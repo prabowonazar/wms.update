@@ -649,7 +649,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'status', 'completedAtStr', 'approvedBy', 'targetBinZone', 'title', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(sessionId) && isAdmin();
+        allow delete: if isValidId(userId) && isValidId(sessionId)
+          && isOwnerOrAdmin(userId)
+          && (canAccessAllWarehouses(userId) || canAccessWarehouse(userId, existing().warehouse))
+          && (existing().status != 'completed' || isAdmin());
 
         match /counts/{countId} {
           allow get: if isValidId(userId) && isValidId(sessionId) && isValidId(countId) && isOwnerOrAdmin(userId)
@@ -700,7 +703,18 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly([
               'physicalCount', 'difference', 'lastScannedAt', 'notes', 'updatedAt'
             ]);
-          allow delete: if isValidId(userId) && isValidId(sessionId) && isValidId(countId) && isAdmin();
+          allow delete: if isValidId(userId) && isValidId(sessionId) && isValidId(countId)
+            && isOwnerOrAdmin(userId)
+            && (
+              isAdmin() || (
+                exists(/databases/$(database)/documents/users/$(userId)/opname_sessions/$(sessionId))
+                && (
+                  canAccessAllWarehouses(userId) ||
+                  canAccessWarehouse(userId, get(/databases/$(database)/documents/users/$(userId)/opname_sessions/$(sessionId)).data.warehouse)
+                )
+                && get(/databases/$(database)/documents/users/$(userId)/opname_sessions/$(sessionId)).data.status != 'completed'
+              )
+            );
         }
       }
 

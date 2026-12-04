@@ -43,6 +43,7 @@ import {
   deleteScanLogFromCloud,
   markScanLogsSyncedInCloud,
   syncOpnameSessionToCloud,
+  deleteOpnameSessionFromCloud,
   syncInboundOrderToCloud,
   deleteInboundOrderFromCloud,
   syncOutboundOrderToCloud,
@@ -349,9 +350,22 @@ export default function App() {
           },
           onOpnameSessions: (sessions) => {
             const now = Date.now();
+            const deletedOpnKey = `scangudang_deleted_opname_ids_v1_${user.uid}`;
+            let deletedIds = new Set<string>();
+            try {
+              const rawDeleted = localStorage.getItem(deletedOpnKey);
+              if (rawDeleted) {
+                const parsed = JSON.parse(rawDeleted) as string[];
+                if (Array.isArray(parsed)) deletedIds = new Set(parsed);
+              }
+            } catch {
+              deletedIds = new Set<string>();
+            }
+            const visibleSessions = sessions.filter((cloudSess) => !deletedIds.has(cloudSess.id));
+
             setOpnameSessions((prevSessions) => {
               const prevMap = new Map(prevSessions.map((s) => [s.id, s]));
-              const merged = sessions.map((cloudSess) => {
+              const merged = visibleSessions.map((cloudSess) => {
                 const dirtyUntil = opnameDirtyUntilRef.current.get(cloudSess.id) || 0;
                 const localSess = prevMap.get(cloudSess.id);
                 if (localSess && now < dirtyUntil) {
@@ -374,9 +388,9 @@ export default function App() {
                 }
                 return cloudSess;
               });
-              const cloudIds = new Set(sessions.map((s) => s.id));
+              const cloudIds = new Set(visibleSessions.map((s) => s.id));
               const pendingLocalOnly = prevSessions.filter((localSess) => {
-                if (cloudIds.has(localSess.id)) return false;
+                if (deletedIds.has(localSess.id) || cloudIds.has(localSess.id)) return false;
                 const dirtyUntil = opnameDirtyUntilRef.current.get(localSess.id) || 0;
                 return now < dirtyUntil;
               });
@@ -978,6 +992,41 @@ export default function App() {
         });
         runCloudTask((uid) => syncOpnameSessionToCloud(uid, sess, changedCounts));
       }
+    });
+  };
+
+  const handleDeleteOpnameSession = (session: OpnameSession) => {
+    if (session.status === 'completed') return;
+    if (!allowedWarehouses.includes(session.warehouse)) {
+      soundService.playErrorBuzz();
+      setCloudError(
+        `Akses ditolak: ${activeUser?.name || 'Operator'} tidak berhak menghapus sesi opname di ${session.warehouse}.`
+      );
+      return;
+    }
+
+    opnameDirtyUntilRef.current.delete(session.id);
+    const activeUid = auth.currentUser?.uid || cloudUser?.uid;
+    if (activeUid) {
+      const deletedOpnKey = `scangudang_deleted_opname_ids_v1_${activeUid}`;
+      try {
+        const raw = localStorage.getItem(deletedOpnKey);
+        const existing = raw ? (JSON.parse(raw) as string[]) : [];
+        const nextIds = Array.from(
+          new Set([session.id, ...(Array.isArray(existing) ? existing : [])])
+        ).slice(0, 200);
+        localStorage.setItem(deletedOpnKey, JSON.stringify(nextIds));
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    const remaining = opnameSessions.filter((s) => s.id !== session.id);
+    setOpnameSessions(remaining);
+    StorageService.saveOpnameSessions(remaining);
+
+    runCloudTask(async (uid) => {
+      await deleteOpnameSessionFromCloud(uid, session.id);
     });
   };
 
@@ -1747,6 +1796,7 @@ export default function App() {
             activeUser={activeUser || users[0]}
             onOpenTestBarcodes={() => setIsBarcodeHelperOpen(true)}
             onApplyOpnameAdjustment={handleApplyOpnameAdjustment}
+            onDeleteOpnameSession={handleDeleteOpnameSession}
             onOpenStockCard={() => setActiveTab('stock_card')}
             onLinkItemBarcode={(sku, barcode) => {
               const updated = inventory.map((item) =>

@@ -23,6 +23,7 @@ import {
   History,
   BookOpenCheck,
   Link2,
+  Trash2,
 } from 'lucide-react';
 import { soundService } from '../../utils/audio';
 
@@ -34,6 +35,7 @@ interface StockOpnameTabProps {
   activeUser: WarehouseUser;
   onOpenTestBarcodes: () => void;
   onApplyOpnameAdjustment: (session: OpnameSession) => void;
+  onDeleteOpnameSession: (session: OpnameSession) => void;
   onOpenStockCard?: () => void;
   onLinkItemBarcode?: (sku: string, barcode: string) => void;
   externalBarcodeToScan?: string | null;
@@ -69,6 +71,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   activeUser,
   onOpenTestBarcodes,
   onApplyOpnameAdjustment,
+  onDeleteOpnameSession,
   onOpenStockCard,
   onLinkItemBarcode,
   externalBarcodeToScan,
@@ -93,6 +96,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   const [scanNotice, setScanNotice] = useState<string | null>(null);
   const [lastScannedBanner, setLastScannedBanner] = useState<string | null>(null);
   const [confirmFinishSession, setConfirmFinishSession] = useState<boolean>(false);
+  const [confirmingDeleteSessionId, setConfirmingDeleteSessionId] = useState<string | null>(null);
 
   // Link unlinked scanned barcode to a master product
   const [linkingScanSku, setLinkingScanSku] = useState<string | null>(null);
@@ -167,6 +171,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
     if (sessionChanged) {
       prevSessionIdRef.current = currentSessId;
       setConfirmFinishSession(false);
+      setConfirmingDeleteSessionId(null);
       setLastScannedBanner(null);
       setLinkingScanSku(null);
       setLinkSearchQuery('');
@@ -811,6 +816,54 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
                     </button>
                   )}
                 </div>
+              </div>
+            )}
+
+            {/* Delete non-completed Opname session action */}
+            {!isSessionCompleted && (
+              <div className="pt-1.5 border-t border-zinc-200/70 flex items-center justify-between gap-2 flex-wrap">
+                {confirmingDeleteSessionId === activeSession.id ? (
+                  <div className="w-full flex items-center justify-between gap-2 bg-red-50 border border-red-200 rounded-xl px-2.5 py-2 animate-in fade-in">
+                    <span className="text-[11px] font-bold text-red-700">
+                      Hapus sesi opname <span className="font-mono">{activeSession.code}</span> dari daftar?
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingDeleteSessionId(null)}
+                        className="px-2.5 py-1 text-[11px] font-bold text-zinc-700 bg-white border border-zinc-200 hover:bg-zinc-100 rounded-lg cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onDeleteOpnameSession(activeSession);
+                          setConfirmingDeleteSessionId(null);
+                          setConfirmFinishSession(false);
+                          setLastScannedBanner(null);
+                          soundService.playSuccessChime();
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+                      >
+                        Ya, Hapus
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <span className="text-[10px] text-zinc-500">
+                      Sesi opname berstatus <strong className="text-emerald-700">AKTIF</strong> dapat dihapus jika batal.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDeleteSessionId(activeSession.id)}
+                      className="text-[11px] font-bold text-red-600 hover:text-red-700 bg-white hover:bg-red-50 border border-red-200 px-2.5 py-1 rounded-xl flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" /> Hapus Sesi
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>

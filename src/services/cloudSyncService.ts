@@ -762,6 +762,41 @@ export async function syncOpnameSessionToCloud(
   }
 }
 
+export async function deleteOpnameSessionFromCloud(
+  uid: string,
+  sessionId: string
+): Promise<boolean> {
+  const safeSessionId = toSafeDocId(sessionId);
+  const sessionPath = `users/${uid}/opname_sessions/${safeSessionId}`;
+  try {
+    const countSnap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'opname_sessions', safeSessionId, 'counts'),
+        where('ownerId', '==', uid)
+      )
+    );
+    if (!countSnap.empty) {
+      const CHUNK = 300;
+      for (let i = 0; i < countSnap.docs.length; i += CHUNK) {
+        const slice = countSnap.docs.slice(i, i + CHUNK);
+        const batch = writeBatch(db);
+        slice.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+    }
+    await deleteDoc(doc(db, 'users', uid, 'opname_sessions', safeSessionId));
+    getSet(knownOpnameSessions, uid).delete(safeSessionId);
+    knownOpnameCounts.delete(`${uid}_${safeSessionId}`);
+    return true;
+  } catch (error) {
+    const errCode = (error as { code?: string })?.code;
+    if (errCode === 'permission-denied') {
+      return false;
+    }
+    handleFirestoreError(error, OperationType.DELETE, sessionPath);
+  }
+}
+
 function areInboundItemsEqual(
   cloudItems: unknown[],
   localItems: Array<{
