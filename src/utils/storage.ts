@@ -306,7 +306,44 @@ export class StorageService {
   // Inbound Orders
   static getInboundOrders(): InboundOrder[] {
     this.ensureDummyCleaned();
-    return this.getItem(KEYS.INBOUND_ORDERS, INITIAL_INBOUND_ORDERS);
+    let orders = this.getItem(KEYS.INBOUND_ORDERS, INITIAL_INBOUND_ORDERS);
+    let changed = false;
+
+    if (
+      typeof window !== 'undefined' &&
+      localStorage.getItem('scangudang_clear_local_receiving_gr_v4') !== '1'
+    ) {
+      localStorage.setItem('scangudang_clear_local_receiving_gr_v4', '1');
+      if (orders.some((o) => o.status !== 'completed' && o.items.length > 0)) {
+        orders = orders.map((o) =>
+          o.status !== 'completed' ? { ...o, items: [] } : o
+        );
+        changed = true;
+      }
+    }
+
+    if (
+      orders.some(
+        (o) =>
+          o.status !== 'completed' &&
+          o.items.length > 0 &&
+          o.items.every((it) => (Number(it.receivedQty) || 0) === 0)
+      )
+    ) {
+      orders = orders.map((o) =>
+        o.status !== 'completed' &&
+        o.items.length > 0 &&
+        o.items.every((it) => (Number(it.receivedQty) || 0) === 0)
+          ? { ...o, items: [] }
+          : o
+      );
+      changed = true;
+    }
+
+    if (changed) {
+      this.setItem(KEYS.INBOUND_ORDERS, orders);
+    }
+    return orders;
   }
 
   static saveInboundOrders(orders: InboundOrder[]): void {
@@ -316,7 +353,21 @@ export class StorageService {
   // Outbound Orders
   static getOutboundOrders(): OutboundOrder[] {
     this.ensureDummyCleaned();
-    return this.getItem(KEYS.OUTBOUND_ORDERS, INITIAL_OUTBOUND_ORDERS);
+    const orders = this.getItem(KEYS.OUTBOUND_ORDERS, INITIAL_OUTBOUND_ORDERS);
+    if (
+      typeof window !== 'undefined' &&
+      localStorage.getItem('scangudang_clear_local_picking_do_v1') !== '1'
+    ) {
+      localStorage.setItem('scangudang_clear_local_picking_do_v1', '1');
+      if (orders.some((o) => o.status !== 'dispatched' && o.items.length > 0)) {
+        const cleared = orders.map((o) =>
+          o.status !== 'dispatched' ? { ...o, items: [] } : o
+        );
+        this.setItem(KEYS.OUTBOUND_ORDERS, cleared);
+        return cleared;
+      }
+    }
+    return orders;
   }
 
   static saveOutboundOrders(orders: OutboundOrder[]): void {

@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   InventoryItem,
   StockCardEntry,
@@ -18,6 +18,8 @@ import {
   FileText,
   Layers,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   AlertTriangle,
   AlertCircle,
   Eye,
@@ -60,6 +62,13 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
   const [searchSkuQuery, setSearchSkuQuery] = useState<string>('');
   const [activeLetterFilter, setActiveLetterFilter] = useState<string | null>(null);
   const [filterOnlyLowStock, setFilterOnlyLowStock] = useState<boolean>(false);
+  const [ledgerSearchQuery, setLedgerSearchQuery] = useState<string>('');
+  const [currentPage, setCurrentPage] = useState<number>(1);
+  const ROWS_PER_PAGE = 25;
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [selectedSku, activeWarehouse, ledgerSearchQuery]);
 
   // Quick form modal for adding manual transaction row
   const [isAddingRow, setIsAddingRow] = useState(false);
@@ -174,9 +183,34 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
     return whStock <= selectedItemBranchMin || currentSisa <= selectedItemBranchMin;
   }, [selectedItem, activeWarehouse, currentSisa, selectedItemBranchMin]);
 
-  // Target blank lines count to match authentic physical paper pad (~16-18 rows)
-  const targetTotalLines = Math.max(16, ledgerRows.length + 3);
-  const blankLinesCount = Math.max(0, targetTotalLines - ledgerRows.length);
+  // Filter ledger rows by in-card search while preserving true historical Sisa
+  const filteredLedgerRows = useMemo(() => {
+    const q = ledgerSearchQuery.trim().toLowerCase();
+    if (!q) return ledgerRows;
+    return ledgerRows.filter(
+      (r) =>
+        r.displayDate.toLowerCase().includes(q) ||
+        r.rawDate.toLowerCase().includes(q) ||
+        r.noNota.toLowerCase().includes(q) ||
+        r.keterangan.toLowerCase().includes(q) ||
+        (r.operator || '').toLowerCase().includes(q)
+    );
+  }, [ledgerRows, ledgerSearchQuery]);
+
+  // Paginate filtered ledger rows at 25 rows per page
+  const totalPages = Math.max(1, Math.ceil(filteredLedgerRows.length / ROWS_PER_PAGE));
+  const safePage = Math.min(currentPage, totalPages);
+  const pageStartIndex = (safePage - 1) * ROWS_PER_PAGE;
+  const paginatedRows = useMemo(
+    () => filteredLedgerRows.slice(pageStartIndex, pageStartIndex + ROWS_PER_PAGE),
+    [filteredLedgerRows, pageStartIndex]
+  );
+
+  // Fill remaining rows up to 25 lines per page to match physical Kartu Stock sheet
+  const blankLinesCount = Math.max(
+    0,
+    ROWS_PER_PAGE - paginatedRows.length - (filteredLedgerRows.length === 0 && ledgerSearchQuery.trim() ? 1 : 0)
+  );
 
   // Handle letter click in top alphabet bar
   const handleLetterClick = (letter: string) => {
@@ -239,6 +273,8 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
     setIsAddingRow(false);
     setNewRowNota('');
     setNewRowKeterangan('');
+    const nextTotalPages = Math.max(1, Math.ceil((ledgerRows.length + 1) / ROWS_PER_PAGE));
+    setCurrentPage(nextTotalPages);
   };
 
   const handlePrint = () => {
@@ -674,12 +710,20 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
           </div>
 
           <div>
-            <label className="text-[11px] text-zinc-400 block mb-1">Keterangan / Tujuan / Supplier</label>
+            <label className="text-[11px] text-zinc-400 block mb-1">
+              {newRowType === 'DO'
+                ? 'Nama Penerima / Customer'
+                : 'Keterangan / Tujuan / Supplier'}
+            </label>
             <input
               type="text"
               value={newRowKeterangan}
               onChange={(e) => setNewRowKeterangan(e.target.value)}
-              placeholder="Contoh: Penerimaan Supplier Jaya / Pengiriman Toko Cabang"
+              placeholder={
+                newRowType === 'DO'
+                  ? 'Contoh: PT Maju Sentosa Bersama / Toko Berkah'
+                  : 'Contoh: Penerimaan Supplier Jaya / Pengiriman Toko Cabang'
+              }
               required
               className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-1.5 text-xs text-white focus:outline-none focus:border-amber-500"
             />
@@ -835,6 +879,100 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
           </div>
         </div>
 
+        {/* Pencarian Cepat di Dalam Kartu Stock */}
+        <div className="mb-2 print:hidden font-sans">
+          <div className="relative flex items-center">
+            <Search className="w-3.5 h-3.5 text-[#2f6a88] absolute left-2.5 pointer-events-none" />
+            <input
+              type="text"
+              value={ledgerSearchQuery}
+              onChange={(e) => setLedgerSearchQuery(e.target.value)}
+              placeholder="Cari di kartu ini (No. Nota, Penerima / Customer, Tgl)..."
+              className="w-full bg-white/85 border border-[#3a7596] focus:border-[#0f3e5c] rounded-md pl-8 pr-8 py-1.5 text-xs font-medium text-[#092233] placeholder:text-[#4e7f9d] focus:outline-none shadow-xs"
+            />
+            {ledgerSearchQuery && (
+              <button
+                type="button"
+                onClick={() => setLedgerSearchQuery('')}
+                className="absolute right-2.5 text-[#2f6a88] hover:text-[#092233] text-xs font-bold cursor-pointer"
+                title="Hapus pencarian"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Navigasi Halaman Atas (25 Baris per Halaman) */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-2 mb-2 border-b border-[#4d8cae]/40 font-sans text-[11px] text-[#0f324c]">
+          <div className="font-semibold">
+            {filteredLedgerRows.length > 0 ? (
+              <>
+                Baris <span className="font-mono font-bold">{pageStartIndex + 1}–{pageStartIndex + paginatedRows.length}</span> dari{' '}
+                <span className="font-mono font-bold">{filteredLedgerRows.length}</span> transaksi
+                {ledgerSearchQuery.trim() && ` (dari ${ledgerRows.length} total)`} ·{' '}
+                <span className="font-bold">Halaman {safePage} / {totalPages}</span>
+              </>
+            ) : ledgerSearchQuery.trim() ? (
+              <>Tidak ada transaksi cocok untuk &ldquo;{ledgerSearchQuery.trim()}&rdquo; · Halaman 1 / 1</>
+            ) : (
+              <>Halaman 1 / 1 (Maks. 25 baris per halaman)</>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 print:hidden flex-wrap">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1 rounded border border-[#2f6a88] bg-white/80 hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed text-[#0f324c] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Sebelumnya</span>
+            </button>
+
+            {Array.from({ length: totalPages }, (_, i) => i + 1)
+              .filter(
+                (pageNum) =>
+                  pageNum === 1 ||
+                  pageNum === totalPages ||
+                  Math.abs(pageNum - safePage) <= 1
+              )
+              .map((pageNum, idx, arr) => {
+                const prevNum = arr[idx - 1];
+                const showEllipsis = prevNum !== undefined && pageNum - prevNum > 1;
+                return (
+                  <React.Fragment key={`top-${pageNum}`}>
+                    {showEllipsis && (
+                      <span className="px-1 font-mono text-[#2c5f7f]">…</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage(pageNum)}
+                      className={`min-w-[26px] px-2 py-1 rounded border font-mono font-bold cursor-pointer transition-colors ${
+                        pageNum === safePage
+                          ? 'bg-[#0f3e5c] border-[#0f3e5c] text-white'
+                          : 'bg-white/75 border-[#3a7596] text-[#0f324c] hover:bg-white'
+                      }`}
+                    >
+                      {pageNum}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              className="px-2.5 py-1 rounded border border-[#2f6a88] bg-white/80 hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed text-[#0f324c] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+            >
+              <span>Selanjutnya</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
         {/* 4. TABEL KARTU STOCK (KOLOM PERSIS DI GAMBAR)
             Kolom: Tgl. | No. Nota | Keterangan | Masuk | Keluar | Sisa
         */}
@@ -865,9 +1003,16 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
                 </tr>
               </thead>
 
-              {/* Table Body: Baris-baris transaksi nyata + garis kosong khas lembar fisik */}
+              {/* Table Body: Maksimal 25 baris transaksi per halaman + garis kosong lembar fisik */}
               <tbody className="divide-y divide-[#4d8cae]">
-                {ledgerRows.map((row) => (
+                {filteredLedgerRows.length === 0 && ledgerSearchQuery.trim() && (
+                  <tr className="bg-white/50">
+                    <td colSpan={6} className="py-2.5 px-3 text-center text-xs font-semibold text-[#1a4a68]">
+                      Tidak ada baris transaksi yang cocok dengan &ldquo;{ledgerSearchQuery.trim()}&rdquo;.
+                    </td>
+                  </tr>
+                )}
+                {paginatedRows.map((row) => (
                   <tr
                     key={row.id}
                     className={`hover:bg-white/40 transition-colors text-[11px] sm:text-xs ${
@@ -885,7 +1030,10 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
                     </td>
 
                     {/* Keterangan */}
-                    <td className="py-1.5 px-2.5 border-r border-[#4d8cae] text-[#092233] truncate max-w-[180px] sm:max-w-xs">
+                    <td
+                      className="py-1.5 px-2.5 border-r border-[#4d8cae] text-[#092233] truncate max-w-[180px] sm:max-w-xs"
+                      title={row.keterangan}
+                    >
                       {row.keterangan}
                     </td>
 
@@ -970,6 +1118,76 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
                 </tr>
               </tfoot>
             </table>
+          </div>
+        </div>
+
+        {/* Navigasi Halaman Bawah Kartu Stock (25 Baris per Halaman) */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-2.5 pb-1 border-b border-[#4d8cae]/40 font-sans text-[11px] text-[#0f324c]">
+          <div className="font-semibold">
+            {filteredLedgerRows.length > 0 ? (
+              <>
+                Menampilkan baris <span className="font-mono font-bold">{pageStartIndex + 1}–{pageStartIndex + paginatedRows.length}</span> dari{' '}
+                <span className="font-mono font-bold">{filteredLedgerRows.length}</span> transaksi
+                {ledgerSearchQuery.trim() && ` (dari ${ledgerRows.length} total)`} ·{' '}
+                <span className="font-bold">Halaman {safePage} / {totalPages}</span>
+              </>
+            ) : ledgerSearchQuery.trim() ? (
+              <>Tidak ada transaksi cocok · Halaman 1 / 1</>
+            ) : (
+              <>Belum ada transaksi mutasi · Halaman 1 / 1 (Maks. 25 baris/hal)</>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 print:hidden flex-wrap">
+            <button
+              type="button"
+              disabled={safePage <= 1}
+              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+              className="px-2.5 py-1 rounded border border-[#2f6a88] bg-white/80 hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed text-[#0f324c] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Sebelumnya</span>
+            </button>
+
+            {Array.from({ length: totalPages }, (_, i) => i + 1)
+              .filter(
+                (pageNum) =>
+                  pageNum === 1 ||
+                  pageNum === totalPages ||
+                  Math.abs(pageNum - safePage) <= 1
+              )
+              .map((pageNum, idx, arr) => {
+                const prevNum = arr[idx - 1];
+                const showEllipsis = prevNum !== undefined && pageNum - prevNum > 1;
+                return (
+                  <React.Fragment key={`bottom-${pageNum}`}>
+                    {showEllipsis && (
+                      <span className="px-1 font-mono text-[#2c5f7f]">…</span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setCurrentPage(pageNum)}
+                      className={`min-w-[26px] px-2 py-1 rounded border font-mono font-bold cursor-pointer transition-colors ${
+                        pageNum === safePage
+                          ? 'bg-[#0f3e5c] border-[#0f3e5c] text-white'
+                          : 'bg-white/75 border-[#3a7596] text-[#0f324c] hover:bg-white'
+                      }`}
+                    >
+                      {pageNum}
+                    </button>
+                  </React.Fragment>
+                );
+              })}
+
+            <button
+              type="button"
+              disabled={safePage >= totalPages}
+              onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+              className="px-2.5 py-1 rounded border border-[#2f6a88] bg-white/80 hover:bg-white disabled:opacity-40 disabled:cursor-not-allowed text-[#0f324c] font-bold flex items-center gap-0.5 cursor-pointer transition-colors"
+            >
+              <span>Selanjutnya</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 

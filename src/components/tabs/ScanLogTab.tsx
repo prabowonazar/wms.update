@@ -26,8 +26,44 @@ import {
   ArrowRight,
   Plus,
   Box,
+  Calendar,
+  X,
 } from 'lucide-react';
 import { soundService } from '../../utils/audio';
+
+type DateFilterMode = 'all' | 'today' | '7days' | 'this_month' | 'month' | 'custom';
+
+const toLocalDateStr = (d: Date): string =>
+  `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+const extractLogDateKey = (timestamp: string): string => {
+  const trimmed = (timestamp || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(trimmed)) {
+    return trimmed.slice(0, 10);
+  }
+  const parsed = new Date(trimmed);
+  if (!Number.isNaN(parsed.getTime())) {
+    return toLocalDateStr(parsed);
+  }
+  return '';
+};
+
+const formatDisplayDate = (dateStr: string): string => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return dateStr;
+  const [y, m, d] = dateStr.split('-');
+  return `${d}/${m}/${y}`;
+};
+
+const formatDisplayMonth = (monthStr: string): string => {
+  if (!/^\d{4}-\d{2}$/.test(monthStr)) return monthStr;
+  const [y, m] = monthStr.split('-');
+  const monthNames = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun',
+    'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des',
+  ];
+  const idx = parseInt(m, 10) - 1;
+  return `${monthNames[idx] || m} ${y}`;
+};
 
 interface ScanLogTabProps {
   inventory: InventoryItem[];
@@ -75,6 +111,12 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
   // Filters for Daftar Scan
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
+  const todayDateStr = toLocalDateStr(new Date());
+  const currentMonthStr = todayDateStr.slice(0, 7);
+  const [dateFilterMode, setDateFilterMode] = useState<DateFilterMode>('all');
+  const [selectedMonth, setSelectedMonth] = useState<string>(currentMonthStr);
+  const [startDate, setStartDate] = useState<string>(todayDateStr);
+  const [endDate, setEndDate] = useState<string>(todayDateStr);
 
   useEffect(() => {
     setScanWarehouse(activeWarehouse);
@@ -195,6 +237,40 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
     }
   };
 
+  // Active date range evaluation
+  const getSevenDaysAgoStr = () => {
+    const d = new Date();
+    d.setDate(d.getDate() - 6);
+    return toLocalDateStr(d);
+  };
+
+  const normalizedCustomStart =
+    startDate && endDate && startDate > endDate ? endDate : startDate;
+  const normalizedCustomEnd =
+    startDate && endDate && startDate > endDate ? startDate : endDate;
+
+  const activePeriodLabel = (() => {
+    switch (dateFilterMode) {
+      case 'today':
+        return `Hari Ini (${formatDisplayDate(todayDateStr)})`;
+      case '7days':
+        return `7 Hari Terakhir (${formatDisplayDate(getSevenDaysAgoStr())} - ${formatDisplayDate(todayDateStr)})`;
+      case 'this_month':
+        return `Bulan Ini (${formatDisplayMonth(currentMonthStr)})`;
+      case 'month':
+        return selectedMonth ? `Bulan ${formatDisplayMonth(selectedMonth)}` : 'Pilih Bulan';
+      case 'custom':
+        if (normalizedCustomStart && normalizedCustomEnd) {
+          return `${formatDisplayDate(normalizedCustomStart)} - ${formatDisplayDate(normalizedCustomEnd)}`;
+        }
+        if (normalizedCustomStart) return `Mulai ${formatDisplayDate(normalizedCustomStart)}`;
+        if (normalizedCustomEnd) return `Sampai ${formatDisplayDate(normalizedCustomEnd)}`;
+        return 'Rentang Tanggal';
+      default:
+        return 'Semua Periode';
+    }
+  })();
+
   // Filtered logs
   const filteredLogs = scanLogs.filter((log) => {
     const matchesSearch =
@@ -211,7 +287,32 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
       (filterType === 'do' && log.type === 'outbound') ||
       (filterType === 'mutation_out' && log.type === 'relocation');
 
-    return matchesSearch && matchesType;
+    const logDateKey = extractLogDateKey(log.timestamp);
+    let matchesDate = true;
+
+    if (dateFilterMode !== 'all') {
+      if (!logDateKey) {
+        matchesDate = false;
+      } else if (dateFilterMode === 'today') {
+        matchesDate = logDateKey === todayDateStr;
+      } else if (dateFilterMode === '7days') {
+        const sevenDaysAgo = getSevenDaysAgoStr();
+        matchesDate = logDateKey >= sevenDaysAgo && logDateKey <= todayDateStr;
+      } else if (dateFilterMode === 'this_month') {
+        matchesDate = logDateKey.startsWith(currentMonthStr);
+      } else if (dateFilterMode === 'month') {
+        matchesDate = !selectedMonth || logDateKey.startsWith(selectedMonth);
+      } else if (dateFilterMode === 'custom') {
+        if (normalizedCustomStart && logDateKey < normalizedCustomStart) {
+          matchesDate = false;
+        }
+        if (normalizedCustomEnd && logDateKey > normalizedCustomEnd) {
+          matchesDate = false;
+        }
+      }
+    }
+
+    return matchesSearch && matchesType && matchesDate;
   });
 
   const exportToCSV = () => {
@@ -248,7 +349,17 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
     const encodedUri = encodeURI(csvContent);
     const link = document.createElement('a');
     link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `Daftar_Scan_Gudang_${new Date().toISOString().slice(0, 10)}.csv`);
+    const periodSuffix =
+      dateFilterMode === 'month' && selectedMonth
+        ? selectedMonth
+        : dateFilterMode === 'custom' && (normalizedCustomStart || normalizedCustomEnd)
+        ? `${normalizedCustomStart || 'awal'}_sd_${normalizedCustomEnd || 'akhir'}`
+        : dateFilterMode === 'today'
+        ? todayDateStr
+        : dateFilterMode === 'this_month'
+        ? currentMonthStr
+        : toLocalDateStr(new Date());
+    link.setAttribute('download', `Daftar_Scan_Gudang_${periodSuffix}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -591,7 +702,7 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
               Riwayat Hasil Scan ({filteredLogs.length})
             </h3>
             <p className="text-[11px] text-zinc-500">
-              Log aktivitas scan barcode di {activeWarehouse}
+              {activeWarehouse} · {activePeriodLabel}
             </p>
           </div>
 
@@ -606,6 +717,98 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
               <span>Export CSV</span>
             </button>
           </div>
+        </div>
+
+        {/* Filter Periode / Rentang Tanggal */}
+        <div className="bg-[#F4F5F7] rounded-2xl p-2.5 space-y-2 border border-zinc-200/70">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5 text-[11px] font-bold text-zinc-700">
+              <Calendar className="w-3.5 h-3.5 text-zinc-500" />
+              <span>Periode Tanggal</span>
+            </div>
+            {dateFilterMode !== 'all' && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDateFilterMode('all');
+                  setSelectedMonth(currentMonthStr);
+                  setStartDate(todayDateStr);
+                  setEndDate(todayDateStr);
+                }}
+                className="text-[10px] font-bold text-zinc-600 hover:text-zinc-950 flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-zinc-200 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+                <span>Reset Tanggal</span>
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1 overflow-x-auto pb-0.5 scrollbar-none">
+            {(
+              [
+                { id: 'all', label: 'Semua' },
+                { id: 'today', label: 'Hari Ini' },
+                { id: '7days', label: '7 Hari' },
+                { id: 'this_month', label: 'Bulan Ini' },
+                { id: 'month', label: 'Per Bulan' },
+                { id: 'custom', label: 'Rentang Tanggal' },
+              ] as { id: DateFilterMode; label: string }[]
+            ).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDateFilterMode(opt.id)}
+                className={`px-2.5 py-1 text-[11px] font-bold rounded-lg transition-all cursor-pointer whitespace-nowrap shrink-0 ${
+                  dateFilterMode === opt.id
+                    ? 'bg-zinc-950 text-[#C6F232] shadow-xs'
+                    : 'bg-white text-zinc-600 hover:text-zinc-900 border border-zinc-200/80'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
+          {dateFilterMode === 'month' && (
+            <div className="pt-1 flex items-center gap-2">
+              <label className="text-[11px] font-bold text-zinc-600 shrink-0">
+                Pilih Bulan:
+              </label>
+              <input
+                type="month"
+                value={selectedMonth}
+                onChange={(e) => setSelectedMonth(e.target.value)}
+                className="flex-1 bg-white border border-zinc-200 rounded-xl px-2.5 py-1.5 text-xs font-mono font-bold text-zinc-900 focus:outline-none focus:border-zinc-900"
+              />
+            </div>
+          )}
+
+          {dateFilterMode === 'custom' && (
+            <div className="pt-1 grid grid-cols-2 gap-2">
+              <div>
+                <label className="text-[10px] font-bold text-zinc-600 block mb-0.5">
+                  Dari Tanggal
+                </label>
+                <input
+                  type="date"
+                  value={startDate}
+                  onChange={(e) => setStartDate(e.target.value)}
+                  className="w-full bg-white border border-zinc-200 rounded-xl px-2.5 py-1.5 text-xs font-mono font-bold text-zinc-900 focus:outline-none focus:border-zinc-900"
+                />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-zinc-600 block mb-0.5">
+                  Sampai Tanggal
+                </label>
+                <input
+                  type="date"
+                  value={endDate}
+                  onChange={(e) => setEndDate(e.target.value)}
+                  className="w-full bg-white border border-zinc-200 rounded-xl px-2.5 py-1.5 text-xs font-mono font-bold text-zinc-900 focus:outline-none focus:border-zinc-900"
+                />
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Filter Tipe Transaksi Pills */}
@@ -664,7 +867,7 @@ export const ScanLogTab: React.FC<ScanLogTabProps> = ({
                     <span>·</span>
                     <span className="font-bold text-zinc-800">Qty: {log.quantity}</span>
                     <span>·</span>
-                    <span>{log.timestamp.slice(11, 16)}</span>
+                    <span>{log.timestamp.replace('T', ' ').slice(0, 16)}</span>
                   </div>
                 </div>
 

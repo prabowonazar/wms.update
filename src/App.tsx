@@ -43,6 +43,7 @@ import {
   markScanLogsSyncedInCloud,
   syncOpnameSessionToCloud,
   syncInboundOrderToCloud,
+  deleteInboundOrderFromCloud,
   syncOutboundOrderToCloud,
   syncStockCardsToCloud,
   syncSpreadsheetSettingsToCloud,
@@ -120,6 +121,8 @@ export default function App() {
   const [cloudError, setCloudError] = useState<string | null>(null);
   const [cloudSuccessMsg, setCloudSuccessMsg] = useState<string | null>(null);
   const cloudUnsubRef = useRef<(() => void) | null>(null);
+  const inboundDirtyUntilRef = useRef<Map<string, number>>(new Map());
+  const outboundDirtyUntilRef = useRef<Map<string, number>>(new Map());
 
   const lockedCloudOperator = useMemo(
     () => isFirebaseUserBranchLocked(cloudUser, users),
@@ -346,12 +349,147 @@ export default function App() {
             StorageService.saveOpnameSessions(sessions);
           },
           onInboundOrders: (orders) => {
-            setInboundOrders(orders);
-            StorageService.saveInboundOrders(orders);
+            const now = Date.now();
+            const baselineKey = `scangudang_suppressed_gr_baselines_v2_${user.uid}`;
+            const clearFlagKey = `scangudang_clear_cloud_receiving_gr_v3_${user.uid}`;
+            const deletedGrKey = `scangudang_deleted_gr_ids_v1_${user.uid}`;
+            let deletedIds = new Set<string>();
+            try {
+              const rawDeleted = localStorage.getItem(deletedGrKey);
+              if (rawDeleted) {
+                const parsed = JSON.parse(rawDeleted) as string[];
+                if (Array.isArray(parsed)) deletedIds = new Set(parsed);
+              }
+            } catch {
+              deletedIds = new Set<string>();
+            }
+
+            let baselines: Record<string, string> = {};
+            try {
+              const raw = localStorage.getItem(baselineKey);
+              baselines = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+            } catch {
+              baselines = {};
+            }
+
+            const visibleOrders = orders.filter((cloudOrd) => !deletedIds.has(cloudOrd.id));
+
+            if (
+              typeof window !== 'undefined' &&
+              visibleOrders.length > 0 &&
+              localStorage.getItem(clearFlagKey) !== '1'
+            ) {
+              localStorage.setItem(clearFlagKey, '1');
+              visibleOrders.forEach((cloudOrd) => {
+                if (cloudOrd.status !== 'completed' && cloudOrd.items.length > 0) {
+                  baselines[cloudOrd.id] = JSON.stringify(cloudOrd.items);
+                }
+              });
+              try {
+                localStorage.setItem(baselineKey, JSON.stringify(baselines));
+              } catch {
+                // ignore storage quota errors
+              }
+            }
+
+            const normalizedOrders = visibleOrders.map((cloudOrd) => {
+              if (cloudOrd.status !== 'completed' && cloudOrd.items.length > 0) {
+                const isAllZeroPreseeded = cloudOrd.items.every(
+                  (it) => (Number(it.receivedQty) || 0) === 0
+                );
+                const matchesSuppressedBaseline =
+                  Boolean(baselines[cloudOrd.id]) &&
+                  baselines[cloudOrd.id] === JSON.stringify(cloudOrd.items);
+
+                if (isAllZeroPreseeded || matchesSuppressedBaseline) {
+                  return { ...cloudOrd, items: [] };
+                }
+              }
+              return cloudOrd;
+            });
+
+            setInboundOrders((prevOrders) => {
+              const prevMap = new Map(prevOrders.map((o) => [o.id, o]));
+              const merged = normalizedOrders.map((cloudOrd) => {
+                const dirtyUntil = inboundDirtyUntilRef.current.get(cloudOrd.id) || 0;
+                const localOrd = prevMap.get(cloudOrd.id);
+                if (localOrd && now < dirtyUntil) {
+                  return localOrd;
+                }
+                return cloudOrd;
+              });
+              // Preserve newly created local GRs whose initial write is still in-flight
+              const cloudIds = new Set(normalizedOrders.map((o) => o.id));
+              const pendingLocalOnly = prevOrders.filter((localOrd) => {
+                if (cloudIds.has(localOrd.id)) return false;
+                const dirtyUntil = inboundDirtyUntilRef.current.get(localOrd.id) || 0;
+                return now < dirtyUntil;
+              });
+              const finalOrders = [...pendingLocalOnly, ...merged];
+              StorageService.saveInboundOrders(finalOrders);
+              return finalOrders;
+            });
           },
           onOutboundOrders: (orders) => {
-            setOutboundOrders(orders);
-            StorageService.saveOutboundOrders(orders);
+            const now = Date.now();
+            const baselineKey = 'scangudang_suppressed_do_baselines_v1';
+            let baselines: Record<string, string> = {};
+            try {
+              const raw = localStorage.getItem(baselineKey);
+              baselines = raw ? (JSON.parse(raw) as Record<string, string>) : {};
+            } catch {
+              baselines = {};
+            }
+
+            if (
+              typeof window !== 'undefined' &&
+              localStorage.getItem('scangudang_clear_cloud_picking_do_v2') !== '1'
+            ) {
+              localStorage.setItem('scangudang_clear_cloud_picking_do_v2', '1');
+              orders.forEach((cloudOrd) => {
+                if (cloudOrd.status !== 'dispatched' && cloudOrd.items.length > 0) {
+                  baselines[cloudOrd.id] = JSON.stringify(cloudOrd.items);
+                }
+              });
+              try {
+                localStorage.setItem(baselineKey, JSON.stringify(baselines));
+              } catch {
+                // ignore storage quota errors
+              }
+            }
+
+            const normalizedOrders = orders.map((cloudOrd) => {
+              if (
+                cloudOrd.status !== 'dispatched' &&
+                baselines[cloudOrd.id] &&
+                baselines[cloudOrd.id] === JSON.stringify(cloudOrd.items)
+              ) {
+                return { ...cloudOrd, items: [] };
+              }
+              return cloudOrd;
+            });
+
+            setOutboundOrders((prevOrders) => {
+              const prevMap = new Map(prevOrders.map((o) => [o.id, o]));
+              const merged = normalizedOrders.map((cloudOrd) => {
+                const dirtyUntil = outboundDirtyUntilRef.current.get(cloudOrd.id) || 0;
+                const localOrd = prevMap.get(cloudOrd.id);
+                if (localOrd && now < dirtyUntil) {
+                  return localOrd;
+                }
+                return cloudOrd;
+              });
+              // Preserve newly created local DOs whose initial write is still in-flight
+              const cloudIds = new Set(normalizedOrders.map((o) => o.id));
+              const pendingLocalOnly = prevOrders.filter((localOrd) => {
+                if (cloudIds.has(localOrd.id)) return false;
+                const dirtyUntil = outboundDirtyUntilRef.current.get(localOrd.id) || 0;
+                return now < dirtyUntil;
+              });
+              const finalOrders = [...pendingLocalOnly, ...merged];
+              StorageService.saveOutboundOrders(finalOrders);
+              return finalOrders;
+            });
           },
           onStockCards: (entries) => {
             setStockCards(entries);
@@ -888,19 +1026,90 @@ export default function App() {
   // Inbound Handlers (Fase 2)
   const handleSaveInboundOrders = (orders: InboundOrder[]) => {
     const prevMap = new Map(inboundOrders.map((o) => [o.id, o]));
+    const dirtyDeadline = Date.now() + 4000;
+    const activeUid = auth.currentUser?.uid || cloudUser?.uid;
+    const baselineKeys = [
+      'scangudang_suppressed_gr_baselines_v1',
+      ...(activeUid ? [`scangudang_suppressed_gr_baselines_v2_${activeUid}`] : []),
+    ];
+    baselineKeys.forEach((bKey) => {
+      try {
+        const raw = localStorage.getItem(bKey);
+        if (raw) {
+          const baselines = JSON.parse(raw) as Record<string, string>;
+          let changed = false;
+          orders.forEach((ord) => {
+            if (baselines[ord.id]) {
+              const prev = prevMap.get(ord.id);
+              if (ord.items.length > 0 || (prev && prev.items.length > 0 && ord.items.length === 0)) {
+                delete baselines[ord.id];
+                changed = true;
+              }
+            }
+          });
+          if (changed) {
+            localStorage.setItem(bKey, JSON.stringify(baselines));
+          }
+        }
+      } catch {
+        // ignore storage errors
+      }
+    });
+
+    orders.forEach((ord) => {
+      const prev = prevMap.get(ord.id);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(ord)) {
+        inboundDirtyUntilRef.current.set(ord.id, dirtyDeadline);
+      }
+    });
+
     setInboundOrders(orders);
     StorageService.saveInboundOrders(orders);
 
     orders.forEach((ord) => {
       const prev = prevMap.get(ord.id);
-      if (prev?.status === 'completed' && ord.status === 'completed') return;
+      if (prev?.status === 'completed' || ord.status === 'completed') return;
       if (!prev || JSON.stringify(prev) !== JSON.stringify(ord)) {
         runCloudTask((uid) => syncInboundOrderToCloud(uid, ord));
       }
     });
   };
 
+  const handleDeleteInboundOrder = (order: InboundOrder) => {
+    if (order.status === 'completed') return;
+    if (!allowedWarehouses.includes(order.warehouse)) {
+      soundService.playErrorBuzz();
+      setCloudError(
+        `Akses ditolak: ${activeUser?.name || 'Operator'} tidak berhak menghapus GR di ${order.warehouse}.`
+      );
+      return;
+    }
+
+    inboundDirtyUntilRef.current.delete(order.id);
+    const activeUid = auth.currentUser?.uid || cloudUser?.uid;
+    if (activeUid) {
+      const deletedGrKey = `scangudang_deleted_gr_ids_v1_${activeUid}`;
+      try {
+        const raw = localStorage.getItem(deletedGrKey);
+        const existing = raw ? (JSON.parse(raw) as string[]) : [];
+        const nextIds = Array.from(new Set([order.id, ...(Array.isArray(existing) ? existing : [])])).slice(0, 200);
+        localStorage.setItem(deletedGrKey, JSON.stringify(nextIds));
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    const remaining = inboundOrders.filter((o) => o.id !== order.id);
+    setInboundOrders(remaining);
+    StorageService.saveInboundOrders(remaining);
+
+    runCloudTask(async (uid) => {
+      await deleteInboundOrderFromCloud(uid, order.id);
+    });
+  };
+
   const handleConfirmInboundReceipt = (order: InboundOrder) => {
+    if (order.status === 'completed') return;
     if (!allowedWarehouses.includes(order.warehouse)) {
       soundService.playErrorBuzz();
       setCloudError(
@@ -965,6 +1174,7 @@ export default function App() {
       status: 'completed',
       receivedAt: now,
     };
+    inboundDirtyUntilRef.current.set(order.id, Date.now() + 4000);
     const updatedOrders = inboundOrders.map((o) =>
       o.id === order.id ? completedOrder : o
     );
@@ -1006,18 +1216,46 @@ export default function App() {
     });
 
     confetti({ particleCount: 50, spread: 70, origin: { y: 0.6 } });
-    alert(`Barang Masuk untuk ${order.poNumber} berhasil diselesaikan & stok bertambah!`);
+    setCloudSuccessMsg(`Barang Masuk untuk ${order.poNumber} berhasil diselesaikan & stok bertambah.`);
+    setTimeout(() => setCloudSuccessMsg(null), 4000);
   };
 
   // Outbound Handlers (Fase 2)
   const handleSaveOutboundOrders = (orders: OutboundOrder[]) => {
     const prevMap = new Map(outboundOrders.map((o) => [o.id, o]));
+    const dirtyDeadline = Date.now() + 4000;
+    try {
+      const raw = localStorage.getItem('scangudang_suppressed_do_baselines_v1');
+      if (raw) {
+        const baselines = JSON.parse(raw) as Record<string, string>;
+        let changed = false;
+        orders.forEach((ord) => {
+          if (ord.items.length > 0 && baselines[ord.id]) {
+            delete baselines[ord.id];
+            changed = true;
+          }
+        });
+        if (changed) {
+          localStorage.setItem('scangudang_suppressed_do_baselines_v1', JSON.stringify(baselines));
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    orders.forEach((ord) => {
+      const prev = prevMap.get(ord.id);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(ord)) {
+        outboundDirtyUntilRef.current.set(ord.id, dirtyDeadline);
+      }
+    });
+
     setOutboundOrders(orders);
     StorageService.saveOutboundOrders(orders);
 
     orders.forEach((ord) => {
       const prev = prevMap.get(ord.id);
-      if (prev?.status === 'dispatched' && ord.status === 'dispatched') return;
+      if (prev?.status === 'dispatched' || ord.status === 'dispatched') return;
       if (!prev || JSON.stringify(prev) !== JSON.stringify(ord)) {
         runCloudTask((uid) => syncOutboundOrderToCloud(uid, ord));
       }
@@ -1025,6 +1263,7 @@ export default function App() {
   };
 
   const handleConfirmOutboundDispatch = (order: OutboundOrder) => {
+    if (order.status === 'dispatched') return;
     if (!allowedWarehouses.includes(order.warehouse)) {
       soundService.playErrorBuzz();
       setCloudError(
@@ -1057,6 +1296,19 @@ export default function App() {
 
     // 2. Generate stock card entries
     const newCardEntries: StockCardEntry[] = [];
+    const customerLabel = (order.customerName || '').trim();
+    const destLabel = (order.destination || '').trim();
+    const recipientDisplay =
+      customerLabel && customerLabel !== 'Pelanggan / Penerima Umum'
+        ? customerLabel
+        : destLabel || customerLabel || 'Pelanggan / Penerima Umum';
+    const doNotes =
+      destLabel &&
+      destLabel.toLowerCase() !== recipientDisplay.toLowerCase() &&
+      destLabel !== 'Cabang Distribusi'
+        ? `${recipientDisplay} (${destLabel})`
+        : recipientDisplay;
+
     order.items.forEach((item) => {
       if (item.pickedQty > 0) {
         const matched = updatedInventory.find((i) => i.sku === item.sku);
@@ -1074,7 +1326,7 @@ export default function App() {
           qtyOut: item.pickedQty,
           balanceAfter: bal,
           operator: activeUser?.name || order.pickerOperator,
-          notes: `Pengeluaran ${order.purpose} ke ${order.destination} (${order.driverName})`,
+          notes: doNotes,
         });
       }
     });
@@ -1089,6 +1341,7 @@ export default function App() {
       status: 'dispatched',
       dispatchedAt: now,
     };
+    outboundDirtyUntilRef.current.set(order.id, Date.now() + 4000);
     const updatedOrders = outboundOrders.map((o) =>
       o.id === order.id ? dispatchedOrder : o
     );
@@ -1130,7 +1383,10 @@ export default function App() {
     });
 
     confetti({ particleCount: 50, spread: 70, origin: { y: 0.6 } });
-    alert(`Barang Keluar untuk ${order.doNumber} berhasil dikonfirmasi & stok berkurang!`);
+    setCloudSuccessMsg(
+      `Barang Keluar untuk ${order.doNumber} (${recipientDisplay}) berhasil dikonfirmasi & stok berkurang.`
+    );
+    setTimeout(() => setCloudSuccessMsg(null), 4000);
   };
 
   // Spreadsheet Sync Handlers (Fase 3)
@@ -1384,6 +1640,15 @@ export default function App() {
             inboundOrders={inboundOrders}
             onSaveInboundOrders={handleSaveInboundOrders}
             onConfirmInboundReceipt={handleConfirmInboundReceipt}
+            onDeleteInboundOrder={handleDeleteInboundOrder}
+            onLinkItemBarcode={(sku, barcode) => {
+              const updated = inventory.map((item) =>
+                item.sku === sku ? { ...item, barcode } : item
+              );
+              syncInventoryDiff(inventory, updated);
+              setInventory(updated);
+              StorageService.saveInventory(updated);
+            }}
             activeWarehouse={activeWarehouse}
             activeUser={activeUser || users[0]}
             onOpenTestBarcodes={() => setIsBarcodeHelperOpen(true)}

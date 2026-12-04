@@ -801,12 +801,19 @@ function isLegacyOrUnchangedInbound(
   const hasUnknownKey = Object.keys(data).some((k) => !allowedKeys.has(k));
   const missingCore =
     !data.createdAt ||
+    typeof data.ownerId !== 'string' ||
+    typeof data.id !== 'string' ||
     typeof data.poNumber !== 'string' ||
     typeof data.supplier !== 'string' ||
     typeof data.orderDate !== 'string' ||
+    !VALID_WAREHOUSES.includes(data.warehouse as WarehouseLocation) ||
+    !['draft', 'receiving', 'completed'].includes(String(data.status || '')) ||
     typeof data.suratJalanNumber !== 'string' ||
+    typeof data.receiverOperator !== 'string' ||
+    typeof data.notes !== 'string' ||
     !Array.isArray(data.items);
   if (hasUnknownKey || missingCore) return true;
+  if (String(data.status || '') === 'completed') return true;
 
   const sameStatus = String(data.status || '') === safeStatus;
   const sameOp =
@@ -820,6 +827,9 @@ function isLegacyOrUnchangedInbound(
   return sameStatus && sameOp && sameNotes && sameReceivedAt && sameItems;
 }
 
+const inboundWriteQueues = new Map<string, Promise<void>>();
+const cachedInboundData = new Map<string, Record<string, unknown>>();
+
 export async function syncInboundOrderToCloud(
   uid: string,
   order: InboundOrder,
@@ -827,63 +837,145 @@ export async function syncInboundOrderToCloud(
   existingData?: Record<string, unknown>
 ): Promise<void> {
   const safeId = toSafeDocId(order.id);
-  const path = `users/${uid}/inbound_orders/${safeId}`;
-  const known = getSet(knownInboundDocs, uid);
-  const safeStatus =
-    order.status === 'draft' || order.status === 'receiving' || order.status === 'completed'
-      ? order.status
-      : 'receiving';
-  try {
-    const ref = doc(db, 'users', uid, 'inbound_orders', safeId);
-    const existsInCloud =
-      knownExists !== undefined ? knownExists : known.has(safeId) || (await getDoc(ref)).exists();
-    const boundedItems = order.items.slice(0, 100).map((it) => ({
-      sku: clampStr(it.sku, 80, 'SKU'),
-      barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
-      name: clampStr(it.name, 200, 'Barang'),
-      orderedQty: safeFiniteNum(it.orderedQty, 0),
-      receivedQty: safeFiniteNum(it.receivedQty, 0),
-      unit: clampStr(it.unit, 32, 'Pcs'),
-      binLocation: clampStr(it.binLocation, 64, 'A-01'),
-    }));
+  const queueKey = `${uid}_${safeId}`;
+  const prevTask = inboundWriteQueues.get(queueKey) || Promise.resolve();
 
-    if (existsInCloud) {
-      known.add(safeId);
-      if (existingData && isLegacyOrUnchangedInbound(existingData, order, safeStatus, boundedItems)) {
-        return;
+  const nextTask = prevTask
+    .catch(() => {})
+    .then(async () => {
+      const path = `users/${uid}/inbound_orders/${safeId}`;
+      const known = getSet(knownInboundDocs, uid);
+      const safeStatus =
+        order.status === 'draft' || order.status === 'receiving' || order.status === 'completed'
+          ? order.status
+          : 'receiving';
+      try {
+        const ref = doc(db, 'users', uid, 'inbound_orders', safeId);
+        let prevDoc = existingData ?? cachedInboundData.get(queueKey);
+        let existsInCloud = knownExists !== undefined ? knownExists : known.has(safeId);
+        if (!existsInCloud || !prevDoc) {
+          const snap = await getDoc(ref);
+          existsInCloud = snap.exists();
+          if (existsInCloud) {
+            prevDoc = snap.data() as Record<string, unknown>;
+            cachedInboundData.set(queueKey, prevDoc);
+          }
+        }
+        const boundedItems = order.items.slice(0, 100).map((it) => ({
+          sku: clampStr(it.sku, 80, 'SKU'),
+          barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
+          name: clampStr(it.name, 200, 'Barang'),
+          orderedQty: safeFiniteNum(it.orderedQty, 0),
+          receivedQty: safeFiniteNum(it.receivedQty, 0),
+          unit: clampStr(it.unit, 32, 'Pcs'),
+          binLocation: clampStr(it.binLocation, 64, 'A-01'),
+        }));
+
+        if (existsInCloud) {
+          known.add(safeId);
+          const prevHasOnlyZeroItems =
+            Boolean(prevDoc) &&
+            Array.isArray(prevDoc?.items) &&
+            prevDoc.items.length > 0 &&
+            prevDoc.items.every(
+              (it) => safeFiniteNum((it as Record<string, unknown>)?.receivedQty, 0) === 0
+            );
+          if (
+            (boundedItems.length === 0 && prevHasOnlyZeroItems) ||
+            (prevDoc && isLegacyOrUnchangedInbound(prevDoc, order, safeStatus, boundedItems))
+          ) {
+            return;
+          }
+          const updatePayload: Record<string, unknown> = {
+            items: boundedItems,
+            status: safeStatus,
+            receiverOperator: clampStr(order.receiverOperator, 100, 'Operator'),
+            notes: clampStr(order.notes, 500),
+            updatedAt: serverTimestamp(),
+          };
+          if (order.receivedAt) updatePayload.receivedAt = clampStr(order.receivedAt, 40);
+          await updateDoc(ref, updatePayload);
+          if (prevDoc) {
+            cachedInboundData.set(queueKey, { ...prevDoc, ...updatePayload });
+          }
+        } else {
+          const createPayload: Record<string, unknown> = {
+            ownerId: uid,
+            id: safeId,
+            poNumber: clampStr(order.poNumber, 80, safeId),
+            supplier: clampStr(order.supplier, 160, 'Supplier'),
+            orderDate: clampStr(order.orderDate, 40),
+            warehouse: sanitizeWarehouse(order.warehouse),
+            status: safeStatus,
+            items: boundedItems,
+            suratJalanNumber: clampStr(order.suratJalanNumber, 80, '-'),
+            receiverOperator: clampStr(order.receiverOperator, 100, 'Operator'),
+            notes: clampStr(order.notes, 500),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (order.receivedAt) createPayload.receivedAt = clampStr(order.receivedAt, 40);
+          await setDoc(ref, createPayload);
+          known.add(safeId);
+          cachedInboundData.set(queueKey, createPayload);
+        }
+      } catch (error) {
+        const errCode = (error as { code?: string })?.code;
+        if (errCode === 'permission-denied') {
+          try {
+            const latestSnap = await getDoc(doc(db, 'users', uid, 'inbound_orders', safeId));
+            if (latestSnap.exists()) {
+              const latestData = latestSnap.data() as Record<string, unknown>;
+              known.add(safeId);
+              cachedInboundData.set(queueKey, latestData);
+              if (
+                String(latestData.status || '') === 'completed' ||
+                order.items.length === 0 ||
+                isLegacyOrUnchangedInbound(latestData, order, safeStatus, [])
+              ) {
+                return;
+              }
+            }
+          } catch {
+            // fall through to standard error reporting
+          }
+        }
+        handleFirestoreError(error, OperationType.WRITE, path);
       }
-      const updatePayload: Record<string, unknown> = {
-        items: boundedItems,
-        status: safeStatus,
-        receiverOperator: clampStr(order.receiverOperator, 100, 'Operator'),
-        notes: clampStr(order.notes, 500),
-        updatedAt: serverTimestamp(),
-      };
-      if (order.receivedAt) updatePayload.receivedAt = clampStr(order.receivedAt, 40);
-      await updateDoc(ref, updatePayload);
-    } else {
-      const createPayload: Record<string, unknown> = {
-        ownerId: uid,
-        id: safeId,
-        poNumber: clampStr(order.poNumber, 80, safeId),
-        supplier: clampStr(order.supplier, 160, 'Supplier'),
-        orderDate: clampStr(order.orderDate, 40),
-        warehouse: sanitizeWarehouse(order.warehouse),
-        status: safeStatus,
-        items: boundedItems,
-        suratJalanNumber: clampStr(order.suratJalanNumber, 80, '-'),
-        receiverOperator: clampStr(order.receiverOperator, 100, 'Operator'),
-        notes: clampStr(order.notes, 500),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (order.receivedAt) createPayload.receivedAt = clampStr(order.receivedAt, 40);
-      await setDoc(ref, createPayload);
-      known.add(safeId);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    });
+
+  inboundWriteQueues.set(queueKey, nextTask);
+  return nextTask;
+}
+
+export async function deleteInboundOrderFromCloud(uid: string, orderId: string): Promise<boolean> {
+  const safeId = toSafeDocId(orderId);
+  const queueKey = `${uid}_${safeId}`;
+  const prevTask = inboundWriteQueues.get(queueKey) || Promise.resolve();
+  let deleted = false;
+
+  const nextTask = prevTask
+    .catch(() => {})
+    .then(async () => {
+      const path = `users/${uid}/inbound_orders/${safeId}`;
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'inbound_orders', safeId));
+        getSet(knownInboundDocs, uid).delete(safeId);
+        cachedInboundData.delete(queueKey);
+        deleted = true;
+      } catch (error) {
+        const errCode = (error as { code?: string })?.code;
+        if (errCode === 'permission-denied') {
+          deleted = false;
+          return;
+        }
+        handleFirestoreError(error, OperationType.DELETE, path);
+      }
+    });
+
+  inboundWriteQueues.set(queueKey, nextTask);
+  await nextTask;
+  return deleted;
 }
 
 function areOutboundItemsEqual(
@@ -952,14 +1044,24 @@ function isLegacyOrUnchangedOutbound(
   const hasUnknownKey = Object.keys(data).some((k) => !allowedKeys.has(k));
   const missingCore =
     !data.createdAt ||
+    typeof data.ownerId !== 'string' ||
+    typeof data.id !== 'string' ||
     typeof data.doNumber !== 'string' ||
     typeof data.destination !== 'string' ||
     typeof data.customerName !== 'string' ||
     typeof data.orderDate !== 'string' ||
+    !VALID_WAREHOUSES.includes(data.warehouse as WarehouseLocation) ||
+    !['draft', 'picking', 'dispatched'].includes(String(data.status || '')) ||
+    !['Penjualan', 'Transfer Cabang', 'Retur Supplier', 'Pemakaian Internal'].includes(
+      String(data.purpose || '')
+    ) ||
     typeof data.driverName !== 'string' ||
     typeof data.vehicleNumber !== 'string' ||
+    typeof data.pickerOperator !== 'string' ||
+    typeof data.notes !== 'string' ||
     !Array.isArray(data.items);
   if (hasUnknownKey || missingCore) return true;
+  if (String(data.status || '') === 'dispatched') return true;
 
   const sameStatus = String(data.status || '') === safeStatus;
   const sameOp =
@@ -974,6 +1076,9 @@ function isLegacyOrUnchangedOutbound(
   return sameStatus && sameOp && sameNotes && sameDispatchedAt && sameItems;
 }
 
+const outboundWriteQueues = new Map<string, Promise<void>>();
+const cachedOutboundData = new Map<string, Record<string, unknown>>();
+
 export async function syncOutboundOrderToCloud(
   uid: string,
   order: OutboundOrder,
@@ -981,72 +1086,114 @@ export async function syncOutboundOrderToCloud(
   existingData?: Record<string, unknown>
 ): Promise<void> {
   const safeId = toSafeDocId(order.id);
-  const path = `users/${uid}/outbound_orders/${safeId}`;
-  const known = getSet(knownOutboundDocs, uid);
-  const safeStatus =
-    order.status === 'draft' || order.status === 'picking' || order.status === 'dispatched'
-      ? order.status
-      : 'picking';
-  const safePurpose =
-    order.purpose === 'Penjualan' ||
-    order.purpose === 'Transfer Cabang' ||
-    order.purpose === 'Retur Supplier' ||
-    order.purpose === 'Pemakaian Internal'
-      ? order.purpose
-      : 'Penjualan';
-  try {
-    const ref = doc(db, 'users', uid, 'outbound_orders', safeId);
-    const existsInCloud =
-      knownExists !== undefined ? knownExists : known.has(safeId) || (await getDoc(ref)).exists();
-    const boundedItems = order.items.slice(0, 100).map((it) => ({
-      sku: clampStr(it.sku, 80, 'SKU'),
-      barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
-      name: clampStr(it.name, 200, 'Barang'),
-      requestedQty: safeFiniteNum(it.requestedQty, 0),
-      pickedQty: safeFiniteNum(it.pickedQty, 0),
-      unit: clampStr(it.unit, 32, 'Pcs'),
-    }));
+  const queueKey = `${uid}_${safeId}`;
+  const prevTask = outboundWriteQueues.get(queueKey) || Promise.resolve();
 
-    if (existsInCloud) {
-      known.add(safeId);
-      if (existingData && isLegacyOrUnchangedOutbound(existingData, order, safeStatus, boundedItems)) {
-        return;
+  const nextTask = prevTask
+    .catch(() => {})
+    .then(async () => {
+      const path = `users/${uid}/outbound_orders/${safeId}`;
+      const known = getSet(knownOutboundDocs, uid);
+      const safeStatus =
+        order.status === 'draft' || order.status === 'picking' || order.status === 'dispatched'
+          ? order.status
+          : 'picking';
+      const safePurpose =
+        order.purpose === 'Penjualan' ||
+        order.purpose === 'Transfer Cabang' ||
+        order.purpose === 'Retur Supplier' ||
+        order.purpose === 'Pemakaian Internal'
+          ? order.purpose
+          : 'Penjualan';
+      try {
+        const ref = doc(db, 'users', uid, 'outbound_orders', safeId);
+        let prevDoc = existingData ?? cachedOutboundData.get(queueKey);
+        let existsInCloud = knownExists !== undefined ? knownExists : known.has(safeId);
+        if (!existsInCloud || !prevDoc) {
+          const snap = await getDoc(ref);
+          existsInCloud = snap.exists();
+          if (existsInCloud) {
+            prevDoc = snap.data() as Record<string, unknown>;
+            cachedOutboundData.set(queueKey, prevDoc);
+          }
+        }
+        const boundedItems = order.items.slice(0, 100).map((it) => ({
+          sku: clampStr(it.sku, 80, 'SKU'),
+          barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
+          name: clampStr(it.name, 200, 'Barang'),
+          requestedQty: safeFiniteNum(it.requestedQty, 0),
+          pickedQty: safeFiniteNum(it.pickedQty, 0),
+          unit: clampStr(it.unit, 32, 'Pcs'),
+        }));
+
+        if (existsInCloud) {
+          known.add(safeId);
+          if (prevDoc && isLegacyOrUnchangedOutbound(prevDoc, order, safeStatus, boundedItems)) {
+            return;
+          }
+          const updatePayload: Record<string, unknown> = {
+            items: boundedItems,
+            status: safeStatus,
+            pickerOperator: clampStr(order.pickerOperator, 100, 'Operator'),
+            notes: clampStr(order.notes, 500),
+            updatedAt: serverTimestamp(),
+          };
+          if (order.dispatchedAt) updatePayload.dispatchedAt = clampStr(order.dispatchedAt, 40);
+          await updateDoc(ref, updatePayload);
+          if (prevDoc) {
+            cachedOutboundData.set(queueKey, { ...prevDoc, ...updatePayload });
+          }
+        } else {
+          const createPayload: Record<string, unknown> = {
+            ownerId: uid,
+            id: safeId,
+            doNumber: clampStr(order.doNumber, 80, safeId),
+            destination: clampStr(order.destination, 160, '-'),
+            customerName: clampStr(order.customerName, 160, '-'),
+            orderDate: clampStr(order.orderDate, 40),
+            warehouse: sanitizeWarehouse(order.warehouse),
+            status: safeStatus,
+            purpose: safePurpose,
+            driverName: clampStr(order.driverName, 120, '-'),
+            vehicleNumber: clampStr(order.vehicleNumber, 40, '-'),
+            items: boundedItems,
+            pickerOperator: clampStr(order.pickerOperator, 100, 'Operator'),
+            notes: clampStr(order.notes, 500),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (order.dispatchedAt) createPayload.dispatchedAt = clampStr(order.dispatchedAt, 40);
+          await setDoc(ref, createPayload);
+          known.add(safeId);
+          cachedOutboundData.set(queueKey, createPayload);
+        }
+      } catch (error) {
+        const errCode = (error as { code?: string })?.code;
+        if (errCode === 'permission-denied') {
+          try {
+            const latestSnap = await getDoc(doc(db, 'users', uid, 'outbound_orders', safeId));
+            if (latestSnap.exists()) {
+              const latestData = latestSnap.data() as Record<string, unknown>;
+              known.add(safeId);
+              cachedOutboundData.set(queueKey, latestData);
+              if (
+                String(latestData.status || '') === 'dispatched' ||
+                order.items.length === 0 ||
+                isLegacyOrUnchangedOutbound(latestData, order, safeStatus, [])
+              ) {
+                return;
+              }
+            }
+          } catch {
+            // fall through to standard error reporting
+          }
+        }
+        handleFirestoreError(error, OperationType.WRITE, path);
       }
-      const updatePayload: Record<string, unknown> = {
-        items: boundedItems,
-        status: safeStatus,
-        pickerOperator: clampStr(order.pickerOperator, 100, 'Operator'),
-        notes: clampStr(order.notes, 500),
-        updatedAt: serverTimestamp(),
-      };
-      if (order.dispatchedAt) updatePayload.dispatchedAt = clampStr(order.dispatchedAt, 40);
-      await updateDoc(ref, updatePayload);
-    } else {
-      const createPayload: Record<string, unknown> = {
-        ownerId: uid,
-        id: safeId,
-        doNumber: clampStr(order.doNumber, 80, safeId),
-        destination: clampStr(order.destination, 160, '-'),
-        customerName: clampStr(order.customerName, 160, '-'),
-        orderDate: clampStr(order.orderDate, 40),
-        warehouse: sanitizeWarehouse(order.warehouse),
-        status: safeStatus,
-        purpose: safePurpose,
-        driverName: clampStr(order.driverName, 120, '-'),
-        vehicleNumber: clampStr(order.vehicleNumber, 40, '-'),
-        items: boundedItems,
-        pickerOperator: clampStr(order.pickerOperator, 100, 'Operator'),
-        notes: clampStr(order.notes, 500),
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      if (order.dispatchedAt) createPayload.dispatchedAt = clampStr(order.dispatchedAt, 40);
-      await setDoc(ref, createPayload);
-      known.add(safeId);
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    });
+
+  outboundWriteQueues.set(queueKey, nextTask);
+  await nextTask;
 }
 
 const VALID_STOCK_CARD_TYPES = new Set<StockCardEntry['transactionType']>([
@@ -1490,13 +1637,13 @@ export async function syncAllLocalDataToCloud(
     // 5. Upload Inbound & Outbound Orders (only allowed warehouses, skip terminal states & unchanged docs)
     for (const order of localState.inboundOrders.filter((o) => allowedSet.has(o.warehouse)).slice(0, 50)) {
       const safeId = toSafeDocId(order.id);
-      if (!completedInboundIds.has(safeId)) {
+      if (!completedInboundIds.has(safeId) && !(existingInbData.has(safeId) && order.items.length === 0)) {
         await syncInboundOrderToCloud(uid, order, knownInb.has(safeId), existingInbData.get(safeId));
       }
     }
     for (const order of localState.outboundOrders.filter((o) => allowedSet.has(o.warehouse)).slice(0, 50)) {
       const safeId = toSafeDocId(order.id);
-      if (!dispatchedOutboundIds.has(safeId)) {
+      if (!dispatchedOutboundIds.has(safeId) && !(existingOutData.has(safeId) && order.items.length === 0)) {
         await syncOutboundOrderToCloud(uid, order, knownOut.has(safeId), existingOutData.get(safeId));
       }
     }
@@ -1903,14 +2050,15 @@ export function subscribeToWarehouseCloud(
             return !DUMMY_INBOUND_IDS.has(d.id);
           })
           .map((d) => {
-            const data = d.data();
+            const data = d.data() as Record<string, unknown>;
+            cachedInboundData.set(`${uid}_${d.id}`, data);
             return {
               id: String(data.id || d.id),
               poNumber: String(data.poNumber || ''),
               supplier: String(data.supplier || ''),
               orderDate: String(data.orderDate || ''),
-              warehouse: sanitizeWarehouse(data.warehouse),
-              status: data.status || 'receiving',
+              warehouse: sanitizeWarehouse(typeof data.warehouse === 'string' ? data.warehouse : undefined),
+              status: (data.status as InboundOrder['status']) || 'receiving',
               receivedAt: data.receivedAt ? String(data.receivedAt) : undefined,
               items: Array.isArray(data.items) ? data.items : [],
               suratJalanNumber: String(data.suratJalanNumber || ''),
@@ -1937,17 +2085,18 @@ export function subscribeToWarehouseCloud(
             return !DUMMY_OUTBOUND_IDS.has(d.id);
           })
           .map((d) => {
-            const data = d.data();
+            const data = d.data() as Record<string, unknown>;
+            cachedOutboundData.set(`${uid}_${d.id}`, data);
             return {
               id: String(data.id || d.id),
               doNumber: String(data.doNumber || ''),
               destination: String(data.destination || ''),
               customerName: String(data.customerName || ''),
               orderDate: String(data.orderDate || ''),
-              warehouse: sanitizeWarehouse(data.warehouse),
-              status: data.status || 'picking',
+              warehouse: sanitizeWarehouse(typeof data.warehouse === 'string' ? data.warehouse : undefined),
+              status: (data.status as OutboundOrder['status']) || 'picking',
               dispatchedAt: data.dispatchedAt ? String(data.dispatchedAt) : undefined,
-              purpose: data.purpose || 'Penjualan',
+              purpose: (data.purpose as OutboundOrder['purpose']) || 'Penjualan',
               driverName: String(data.driverName || ''),
               vehicleNumber: String(data.vehicleNumber || ''),
               items: Array.isArray(data.items) ? data.items : [],

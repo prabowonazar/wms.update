@@ -49,12 +49,25 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   externalBarcodeToScan,
   onClearExternalBarcode,
 }) => {
-  // Select active outbound order
+  // Select active outbound order (prefer 'picking' status)
   const [activeOrderId, setActiveOrderId] = useState<string>(
     outboundOrders.find((o) => o.status === 'picking')?.id || outboundOrders[0]?.id || ''
   );
 
-  const activeOrder = outboundOrders.find((o) => o.id === activeOrderId) || outboundOrders[0];
+  useEffect(() => {
+    if (outboundOrders.length === 0) return;
+    const exists = outboundOrders.some((o) => o.id === activeOrderId);
+    if (!exists) {
+      const preferred =
+        outboundOrders.find((o) => o.status === 'picking')?.id || outboundOrders[0]?.id || '';
+      setActiveOrderId(preferred);
+    }
+  }, [outboundOrders, activeOrderId]);
+
+  const activeOrder =
+    outboundOrders.find((o) => o.id === activeOrderId) ||
+    outboundOrders.find((o) => o.status === 'picking') ||
+    outboundOrders[0];
 
   // Scanner & immediate feedback state
   const [showScanner, setShowScanner] = useState(false);
@@ -62,17 +75,16 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   const [lastScannedSku, setLastScannedSku] = useState<string | null>(null);
   const [stockWarningMsg, setStockWarningMsg] = useState<string | null>(null);
 
-  // Unmatched barcode inline resolver (replaces blocked window.alert)
-  const [unmatchedBarcode, setUnmatchedBarcode] = useState<string | null>(null);
+  // Optional inline catalog linker for unregistered SCAN-* barcodes already added to DO
+  const [linkingScanSku, setLinkingScanSku] = useState<string | null>(null);
   const [linkSearchQuery, setLinkSearchQuery] = useState('');
-  const [customNewName, setCustomNewName] = useState('');
-  const [customNewQty, setCustomNewQty] = useState(1);
 
   // Manual catalog search to add item to DO
   const [catalogSearch, setCatalogSearch] = useState('');
 
-  // Inline dispatch confirmation (avoids iframe confirm issues)
+  // Inline dispatch & clear items confirmation (avoids iframe confirm issues)
   const [confirmingDispatch, setConfirmingDispatch] = useState(false);
+  const [confirmingClearItems, setConfirmingClearItems] = useState(false);
 
   // New DO modal
   const [isCreatingDO, setIsCreatingDO] = useState(false);
@@ -83,13 +95,30 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   const [newDriver, setNewDriver] = useState('');
   const [newNotes, setNewNotes] = useState('');
 
+  const matchesBarcode = (a?: string, b?: string): boolean => {
+    const sa = (a || '').trim().toLowerCase();
+    const sb = (b || '').trim().toLowerCase();
+    if (!sa || !sb) return false;
+    if (sa === sb) return true;
+    // Handle EAN-13 / UPC-A leading zero variations
+    if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+      const stripA = sa.replace(/^0+/, '');
+      const stripB = sb.replace(/^0+/, '');
+      return stripA !== '' && stripA === stripB;
+    }
+    return false;
+  };
+
   const addOrIncrementOrderItem = (
     order: OutboundOrder,
     itemData: { sku: string; barcode: string; name: string; unit: string },
     qtyToAdd = 1
   ) => {
+    if (order.status === 'dispatched') return;
     const existingIndex = order.items.findIndex(
-      (it) => it.sku.trim().toLowerCase() === itemData.sku.trim().toLowerCase()
+      (it) =>
+        it.sku.trim().toLowerCase() === itemData.sku.trim().toLowerCase() ||
+        matchesBarcode(it.barcode, itemData.barcode)
     );
 
     const masterInv = inventory.find((m) => m.sku === itemData.sku);
@@ -97,16 +126,18 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
     let updatedItems: OutboundItem[];
     let nextPickedQty = qtyToAdd;
+    let finalSku = itemData.sku;
 
     if (existingIndex >= 0) {
       const existing = order.items[existingIndex];
+      finalSku = existing.sku;
       nextPickedQty = existing.pickedQty + qtyToAdd;
       const updatedItem: OutboundItem = {
         ...existing,
         pickedQty: nextPickedQty,
         requestedQty: Math.max(existing.requestedQty, nextPickedQty),
       };
-      // Move recently scanned item to top so it's immediately visible
+      // Move recently scanned item to top so it's immediately visible in Daftar Item DO
       updatedItems = [
         updatedItem,
         ...order.items.filter((_, idx) => idx !== existingIndex),
@@ -134,9 +165,9 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
     );
     onSaveOutboundOrders(updatedOrders);
 
-    setLastScannedSku(itemData.sku);
+    setLastScannedSku(finalSku);
     setLastScannedItemName(`${itemData.name} (Qty: ${nextPickedQty})`);
-    setUnmatchedBarcode(null);
+    setLinkingScanSku(null);
     setLinkSearchQuery('');
 
     if (masterInv && currentStock < nextPickedQty) {
@@ -150,16 +181,13 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
   // Handle barcode scanned during outbound
   const handleBarcodeDecoded = (code: string) => {
-    if (!activeOrder) return;
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
     const rawTrimmed = code.trim();
     if (!rawTrimmed) return;
-    const normalized = rawTrimmed.toLowerCase();
 
-    // 1. Check if barcode matches any item already in DO
+    // 1. Check if barcode or SKU matches any item already in DO
     const existingItem = activeOrder.items.find(
-      (it) =>
-        it.barcode.trim().toLowerCase() === normalized ||
-        it.sku.trim().toLowerCase() === normalized
+      (it) => matchesBarcode(it.barcode, rawTrimmed) || matchesBarcode(it.sku, rawTrimmed)
     );
 
     if (existingItem) {
@@ -179,9 +207,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
     // 2. Check master inventory by barcode or SKU
     const master = inventory.find(
-      (m) =>
-        m.barcode.trim().toLowerCase() === normalized ||
-        m.sku.trim().toLowerCase() === normalized
+      (m) => matchesBarcode(m.barcode, rawTrimmed) || matchesBarcode(m.sku, rawTrimmed)
     );
 
     if (master) {
@@ -189,7 +215,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
         activeOrder,
         {
           sku: master.sku,
-          barcode: master.barcode,
+          barcode: master.barcode || rawTrimmed,
           name: master.name,
           unit: master.unit,
         },
@@ -199,14 +225,19 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
       return;
     }
 
-    // 3. Barcode not found in catalog -> show inline linking/add card instead of blocked alert()
-    soundService.playErrorBuzz();
-    setUnmatchedBarcode(rawTrimmed);
-    setLinkSearchQuery('');
-    setCustomNewName('');
-    setCustomNewQty(1);
-    setLastScannedItemName(null);
-    setStockWarningMsg(null);
+    // 3. Barcode not linked in catalog yet -> STILL add immediately to Daftar Item DO!
+    const scanSku = `SCAN-${rawTrimmed.replace(/\s+/g, '').slice(0, 60)}`;
+    addOrIncrementOrderItem(
+      activeOrder,
+      {
+        sku: scanSku,
+        barcode: rawTrimmed,
+        name: `Item Scan (${rawTrimmed})`,
+        unit: 'PCS',
+      },
+      1
+    );
+    soundService.playScanBeep();
   };
 
   useEffect(() => {
@@ -217,7 +248,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   }, [externalBarcodeToScan]);
 
   const handleUpdateItemPicked = (sku: string, newQty: number) => {
-    if (!activeOrder) return;
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
     const validQty = Math.max(0, newQty);
     const updatedItems = activeOrder.items.map((it) =>
       it.sku === sku
@@ -248,7 +279,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   };
 
   const handleRemoveOrderItem = (sku: string) => {
-    if (!activeOrder) return;
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
     const updatedItems = activeOrder.items.filter((it) => it.sku !== sku);
     const updatedOrder = { ...activeOrder, items: updatedItems };
     const updatedOrders = outboundOrders.map((o) =>
@@ -261,46 +292,89 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
     }
   };
 
-  const handleLinkScannedBarcodeToCatalog = (item: InventoryItem) => {
-    if (!activeOrder || !unmatchedBarcode) return;
-    if (onLinkItemBarcode) {
-      onLinkItemBarcode(item.sku, unmatchedBarcode);
-    }
-    addOrIncrementOrderItem(
-      activeOrder,
-      {
-        sku: item.sku,
-        barcode: unmatchedBarcode,
-        name: item.name,
-        unit: item.unit,
-      },
-      1
+  const handleClearAllOrderItems = () => {
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
+    const updatedOrder: OutboundOrder = { ...activeOrder, items: [] };
+    const updatedOrders = outboundOrders.map((o) =>
+      o.id === activeOrder.id ? updatedOrder : o
     );
-    soundService.playSuccessChime();
+    onSaveOutboundOrders(updatedOrders);
+    setLastScannedSku(null);
+    setLastScannedItemName(null);
+    setLinkingScanSku(null);
+    setStockWarningMsg(null);
+    setConfirmingClearItems(false);
+    setConfirmingDispatch(false);
   };
 
-  const handleAddCustomBarcodeItem = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!activeOrder || !unmatchedBarcode) return;
-    const label = customNewName.trim() || `Produk (${unmatchedBarcode})`;
-    const qty = Math.max(1, customNewQty || 1);
-    const customSku = `SKU-${unmatchedBarcode.slice(-6).toUpperCase()}`;
+  const handleReplaceScanItemWithCatalog = (scanSku: string, catalogItem: InventoryItem) => {
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
+    const scanLine = activeOrder.items.find((it) => it.sku === scanSku);
+    if (!scanLine) return;
 
-    addOrIncrementOrderItem(
-      activeOrder,
-      {
-        sku: customSku,
-        barcode: unmatchedBarcode,
-        name: label,
-        unit: 'PCS',
-      },
-      qty
+    if (onLinkItemBarcode && scanLine.barcode) {
+      onLinkItemBarcode(catalogItem.sku, scanLine.barcode);
+    }
+
+    const existingCatalogIdx = activeOrder.items.findIndex((it) => it.sku === catalogItem.sku);
+    let updatedItems: OutboundItem[];
+    let resultingQty = scanLine.pickedQty;
+
+    if (existingCatalogIdx >= 0) {
+      const existing = activeOrder.items[existingCatalogIdx];
+      resultingQty = existing.pickedQty + scanLine.pickedQty;
+      updatedItems = activeOrder.items
+        .filter((it) => it.sku !== scanSku)
+        .map((it) =>
+          it.sku === catalogItem.sku
+            ? {
+                ...it,
+                barcode: scanLine.barcode || it.barcode,
+                pickedQty: resultingQty,
+                requestedQty: Math.max(it.requestedQty, resultingQty),
+              }
+            : it
+        );
+    } else {
+      updatedItems = activeOrder.items.map((it) =>
+        it.sku === scanSku
+          ? {
+              ...it,
+              sku: catalogItem.sku,
+              name: catalogItem.name,
+              unit: catalogItem.unit || 'PCS',
+            }
+          : it
+      );
+    }
+
+    const updatedOrder: OutboundOrder = {
+      ...activeOrder,
+      items: updatedItems,
+      pickerOperator: activeUser.name,
+    };
+    onSaveOutboundOrders(
+      outboundOrders.map((o) => (o.id === activeOrder.id ? updatedOrder : o))
     );
+
+    setLastScannedSku(catalogItem.sku);
+    setLastScannedItemName(`${catalogItem.name} (Qty: ${resultingQty})`);
+    setLinkingScanSku(null);
+    setLinkSearchQuery('');
+
+    const currentStock = catalogItem.stock[activeOrder.warehouse] || 0;
+    if (currentStock < resultingQty) {
+      setStockWarningMsg(
+        `Stok ${catalogItem.name} di ${activeOrder.warehouse} saat ini ${currentStock} ${catalogItem.unit} (lebih kecil dari Qty DO ${resultingQty}).`
+      );
+    } else {
+      setStockWarningMsg(null);
+    }
     soundService.playSuccessChime();
   };
 
   const handleFinalizeDispatch = () => {
-    if (!activeOrder) return;
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
     setConfirmingDispatch(false);
     onConfirmOutboundDispatch(activeOrder);
     soundService.playSuccessChime();
@@ -314,8 +388,8 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
     const newOrder: OutboundOrder = {
       id: 'outbound-' + Date.now(),
       doNumber: doNum,
-      destination: newDestination.trim() || 'Cabang Distribusi',
-      customerName: newCustomer.trim() || 'Pelanggan / Penerima Umum',
+      destination: newDestination.trim() || newCustomer.trim() || 'Cabang Distribusi',
+      customerName: newCustomer.trim() || newDestination.trim() || 'Pelanggan / Penerima Umum',
       orderDate: new Date().toISOString().slice(0, 10),
       warehouse: activeWarehouse,
       status: 'picking',
@@ -336,7 +410,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
     setNewNotes('');
     setLastScannedSku(null);
     setLastScannedItemName(null);
-    setUnmatchedBarcode(null);
+    setLinkingScanSku(null);
     setShowScanner(true);
     soundService.playSuccessChime();
   };
@@ -432,8 +506,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                   type="text"
                   value={newDestination}
                   onChange={(e) => setNewDestination(e.target.value)}
-                  placeholder="Cabang Surabaya / Alamat Pelanggan"
-                  required
+                  placeholder="Opsional: Kota / Alamat / Cabang"
                   className="w-full bg-white border border-zinc-200 rounded-xl px-3 py-2 text-xs font-semibold text-zinc-900 focus:outline-none focus:border-zinc-900"
                 />
               </div>
@@ -458,13 +531,14 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
               <div>
                 <label className="text-[11px] font-bold text-zinc-700 block mb-1">
-                  Nama Penerima/Customer
+                  Nama Penerima / Customer
                 </label>
                 <input
                   type="text"
                   value={newCustomer}
                   onChange={(e) => setNewCustomer(e.target.value)}
                   placeholder="PT Maju Sentosa Bersama"
+                  required
                   className="w-full bg-white border border-zinc-200 rounded-xl px-3 py-2 text-xs font-semibold text-zinc-900 focus:outline-none focus:border-zinc-900"
                 />
               </div>
@@ -511,7 +585,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                 setActiveOrderId(order.id);
                 setLastScannedSku(null);
                 setLastScannedItemName(null);
-                setUnmatchedBarcode(null);
+                setLinkingScanSku(null);
                 setStockWarningMsg(null);
               }}
               className={`px-3 py-2 rounded-2xl text-left border shrink-0 transition-all cursor-pointer ${
@@ -547,7 +621,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                   activeOrder?.id === order.id ? 'text-zinc-300' : 'text-zinc-500'
                 }`}
               >
-                {order.destination}
+                {order.customerName || order.destination}
               </div>
             </button>
           ))}
@@ -660,7 +734,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                   <div className="flex items-center gap-1.5 flex-wrap">
                     <CheckCircle2 className="w-4 h-4 text-[#C6F232] shrink-0" />
                     <span className="text-[10px] font-mono font-black uppercase text-[#C6F232]">
-                      Produk Terbaca — Atur Qty Keluar
+                      Masuk ke Daftar DO — Atur Qty Keluar
                     </span>
                     <span className="font-mono text-[10px] bg-zinc-800 text-zinc-200 px-2 py-0.5 rounded-md">
                       {lastScannedItemObj.sku}
@@ -679,6 +753,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                   onClick={() => {
                     setLastScannedSku(null);
                     setLastScannedItemName(null);
+                    setLinkingScanSku(null);
                   }}
                   className="p-1 text-zinc-400 hover:text-white rounded-lg cursor-pointer"
                   title="Tutup kartu sorotan"
@@ -687,15 +762,34 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800">
+              <div className="flex items-center justify-between gap-2 pt-2 border-t border-zinc-800 flex-wrap">
                 <div className="text-[11px] font-mono text-zinc-300">
-                  Stok {activeOrder.warehouse}:{' '}
-                  <strong className="text-[#C6F232]">
-                    {inventory.find((m) => m.sku === lastScannedItemObj.sku)?.stock[
-                      activeOrder.warehouse
-                    ] || 0}{' '}
-                    {lastScannedItemObj.unit}
-                  </strong>
+                  {lastScannedItemObj.sku.startsWith('SCAN-') ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLinkingScanSku(
+                          linkingScanSku === lastScannedItemObj.sku ? null : lastScannedItemObj.sku
+                        )
+                      }
+                      className="text-[11px] font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-400/50 px-2.5 py-1 rounded-lg flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3 h-3" />
+                      {linkingScanSku === lastScannedItemObj.sku
+                        ? 'Tutup Pilihan Katalog'
+                        : 'Hubungkan ke Produk Katalog'}
+                    </button>
+                  ) : (
+                    <>
+                      Stok {activeOrder.warehouse}:{' '}
+                      <strong className="text-[#C6F232]">
+                        {inventory.find((m) => m.sku === lastScannedItemObj.sku)?.stock[
+                          activeOrder.warehouse
+                        ] || 0}{' '}
+                        {lastScannedItemObj.unit}
+                      </strong>
+                    </>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -751,100 +845,65 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
             </div>
           )}
 
-          {/* INLINE UNMATCHED BARCODE RESOLVER (Appears when scanned barcode isn't linked to a product yet!) */}
-          {unmatchedBarcode && (
-            <div className="p-3.5 bg-amber-50 border-2 border-amber-400 rounded-2xl space-y-3 animate-in fade-in">
+          {/* OPTIONAL CATALOG LINKER FOR SCAN-* ITEM ALREADY IN DO */}
+          {linkingScanSku && (
+            <div className="p-3.5 bg-amber-50 border-2 border-amber-400 rounded-2xl space-y-2.5 animate-in fade-in">
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <div className="flex items-center gap-1.5 text-xs font-black text-amber-900">
-                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>
-                      Barcode Terbaca: <span className="font-mono underline">{unmatchedBarcode}</span>
-                    </span>
+                    <Link2 className="w-4 h-4 text-amber-600 shrink-0" />
+                    <span>Hubungkan Item Scan ke Produk Katalog</span>
                   </div>
                   <p className="text-[11px] text-amber-800 mt-0.5">
-                    Barcode ini belum terhubung ke barang di katalog. Pilih barang di bawah untuk menghubungkan &amp; menambahkan Qty DO, atau input sebagai item baru:
+                    Pilih produk di bawah agar stok gudang terpotong otomatis saat DO dikonfirmasi:
                   </p>
                 </div>
                 <button
                   type="button"
-                  onClick={() => setUnmatchedBarcode(null)}
+                  onClick={() => setLinkingScanSku(null)}
                   className="p-1 text-amber-700 hover:text-amber-950 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              {/* Search & Link to existing catalog item */}
-              <div className="space-y-1.5">
-                <div className="relative">
-                  <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={linkSearchQuery}
-                    onChange={(e) => setLinkSearchQuery(e.target.value)}
-                    placeholder="Cari nama barang / SKU untuk dihubungkan..."
-                    className="w-full bg-white border border-amber-300 rounded-xl pl-8 pr-3 py-2 text-xs font-semibold text-zinc-900 focus:outline-none focus:border-zinc-900"
-                  />
-                </div>
-
-                <div className="max-h-40 overflow-y-auto space-y-1 bg-white border border-amber-200 rounded-xl p-1.5">
-                  {linkSearchResults.map((inv) => (
-                    <button
-                      key={inv.sku}
-                      type="button"
-                      onClick={() => handleLinkScannedBarcodeToCatalog(inv)}
-                      className="w-full text-left p-2 hover:bg-[#F4F5F7] rounded-lg flex items-center justify-between gap-2 cursor-pointer transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-mono text-[10px] font-bold bg-[#C6F232] text-zinc-950 px-1.5 py-0.5 rounded">
-                            {inv.sku}
-                          </span>
-                          <span className="text-xs font-bold text-zinc-900 truncate">
-                            {inv.name}
-                          </span>
-                        </div>
-                        <span className="text-[10px] text-zinc-500 font-mono">
-                          Stok {activeOrder.warehouse}: {inv.stock[activeOrder.warehouse] || 0} {inv.unit}
-                        </span>
-                      </div>
-                      <span className="text-[10px] font-bold bg-[#18181B] text-[#C6F232] px-2 py-1 rounded-lg flex items-center gap-1 shrink-0">
-                        <Link2 className="w-3 h-3" /> Pilih &amp; +1 Qty
-                      </span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* Quick add as custom DO line item */}
-              <form
-                onSubmit={handleAddCustomBarcodeItem}
-                className="pt-2 border-t border-amber-200 flex flex-col sm:flex-row gap-2"
-              >
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="text"
-                  value={customNewName}
-                  onChange={(e) => setCustomNewName(e.target.value)}
-                  placeholder={`Nama barang (default: Produk ${unmatchedBarcode})`}
-                  className="flex-1 bg-white border border-amber-300 rounded-xl px-3 py-1.5 text-xs font-semibold text-zinc-900 focus:outline-none"
+                  value={linkSearchQuery}
+                  onChange={(e) => setLinkSearchQuery(e.target.value)}
+                  placeholder="Cari nama barang / SKU untuk dihubungkan..."
+                  className="w-full bg-white border border-amber-300 rounded-xl pl-8 pr-3 py-2 text-xs font-semibold text-zinc-900 focus:outline-none focus:border-zinc-900"
                 />
-                <div className="flex items-center gap-2">
-                  <input
-                    type="number"
-                    min="1"
-                    value={customNewQty}
-                    onChange={(e) => setCustomNewQty(Math.max(1, parseInt(e.target.value) || 1))}
-                    className="w-16 bg-white border border-amber-300 rounded-xl px-2 py-1.5 text-xs font-bold text-center text-zinc-900"
-                  />
+              </div>
+
+              <div className="max-h-40 overflow-y-auto space-y-1 bg-white border border-amber-200 rounded-xl p-1.5">
+                {linkSearchResults.map((inv) => (
                   <button
-                    type="submit"
-                    className="px-3 py-1.5 bg-[#18181B] hover:bg-zinc-800 text-[#C6F232] text-xs font-bold rounded-xl cursor-pointer whitespace-nowrap"
+                    key={inv.sku}
+                    type="button"
+                    onClick={() => handleReplaceScanItemWithCatalog(linkingScanSku, inv)}
+                    className="w-full text-left p-2 hover:bg-[#F4F5F7] rounded-lg flex items-center justify-between gap-2 cursor-pointer transition-colors"
                   >
-                    + Tambah Item Baru
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono text-[10px] font-bold bg-[#C6F232] text-zinc-950 px-1.5 py-0.5 rounded">
+                          {inv.sku}
+                        </span>
+                        <span className="text-xs font-bold text-zinc-900 truncate">{inv.name}</span>
+                      </div>
+                      <span className="text-[10px] text-zinc-500 font-mono">
+                        Stok {activeOrder.warehouse}: {inv.stock[activeOrder.warehouse] || 0}{' '}
+                        {inv.unit}
+                      </span>
+                    </div>
+                    <span className="text-[10px] font-bold bg-[#18181B] text-[#C6F232] px-2 py-1 rounded-lg flex items-center gap-1 shrink-0">
+                      <Link2 className="w-3 h-3" /> Pilih Produk
+                    </span>
                   </button>
-                </div>
-              </form>
+                ))}
+              </div>
             </div>
           )}
 
@@ -924,14 +983,45 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
           {/* List Item Picking & Verification */}
           <div className="space-y-2.5 pt-1">
-            <h4 className="text-xs font-black text-zinc-950 uppercase tracking-wider flex items-center gap-1.5">
-              <ClipboardCheck className="w-3.5 h-3.5 text-zinc-500" /> Daftar Item DO &amp; Saldo
-              Gudang ({activeOrder.items.length})
-            </h4>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <h4 className="text-xs font-black text-zinc-950 uppercase tracking-wider flex items-center gap-1.5">
+                <ClipboardCheck className="w-3.5 h-3.5 text-zinc-500" /> Daftar Item DO &amp; Saldo
+                Gudang ({activeOrder.items.length})
+              </h4>
+
+              {activeOrder.items.length > 0 && activeOrder.status !== 'dispatched' && (
+                confirmingClearItems ? (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingClearItems(false)}
+                      className="text-[10px] font-bold px-2 py-1 rounded-lg bg-zinc-200 hover:bg-zinc-300 text-zinc-800 cursor-pointer"
+                    >
+                      Batal
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleClearAllOrderItems}
+                      className="text-[10px] font-extrabold px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white cursor-pointer"
+                    >
+                      Ya, Kosongkan
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingClearItems(true)}
+                    className="text-[11px] font-bold text-red-600 hover:text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 px-2.5 py-1 rounded-xl flex items-center gap-1 cursor-pointer transition-colors"
+                  >
+                    <Trash2 className="w-3 h-3" /> Kosongkan Daftar
+                  </button>
+                )
+              )}
+            </div>
 
             {activeOrder.items.length === 0 ? (
               <div className="p-4 bg-[#F4F5F7] border border-dashed border-zinc-300 rounded-2xl text-center text-xs text-zinc-500">
-                Belum ada item di DO ini. Scan barcode pakai kamera atau cari barang di kolom atas untuk menambahkan Qty.
+                Daftar Item DO kosong. Scan barcode barang untuk memasukkannya ke daftar DO ini.
               </div>
             ) : (
               <div className="space-y-2">
@@ -972,6 +1062,18 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                               {currentPhysicalStock} {item.unit}
                             </span>
                           </p>
+                          {item.sku.startsWith('SCAN-') && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setLinkingScanSku(linkingScanSku === item.sku ? null : item.sku)
+                              }
+                              className="mt-1.5 inline-flex items-center gap-1 text-[10px] font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 px-2 py-0.5 rounded-lg cursor-pointer"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              Hubungkan ke Katalog (agar stok terpotong)
+                            </button>
+                          )}
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
@@ -1047,7 +1149,23 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
 
             {/* Tombol Konfirmasi Selesai Pengeluaran */}
             <div className="pt-2">
-              {confirmingDispatch ? (
+              {activeOrder.status === 'dispatched' ? (
+                <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-2xl flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-800">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      DO {activeOrder.doNumber} sudah dikonfirmasi &amp; terkirim.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsCreatingDO(true)}
+                    className="text-[11px] font-extrabold bg-[#18181B] text-[#C6F232] px-3 py-1.5 rounded-xl shrink-0 cursor-pointer"
+                  >
+                    + Buat DO Baru
+                  </button>
+                </div>
+              ) : confirmingDispatch ? (
                 <div className="p-3 bg-zinc-950 text-white rounded-2xl space-y-2.5">
                   <p className="text-xs font-semibold text-zinc-200">
                     Konfirmasi pengeluaran barang untuk{' '}
