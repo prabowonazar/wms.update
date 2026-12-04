@@ -754,7 +754,10 @@ service cloud.firestore {
           && incoming().diff(existing()).affectedKeys().hasOnly([
             'items', 'status', 'dispatchedAt', 'pickerOperator', 'notes', 'updatedAt'
           ]);
-        allow delete: if isValidId(userId) && isValidId(orderId) && isAdmin();
+        allow delete: if isValidId(userId) && isValidId(orderId)
+          && isOwnerOrAdmin(userId)
+          && (canAccessAllWarehouses(userId) || canAccessWarehouse(userId, existing().warehouse))
+          && (existing().status != 'dispatched' || isAdmin());
       }
 
       // Stock Cards (Kartu Stok)

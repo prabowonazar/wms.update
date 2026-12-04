@@ -131,11 +131,54 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
     );
   }, [stockCards, selectedItem, activeWarehouse]);
 
+  const wmsStock = selectedItem?.stock[activeWarehouse] ?? 0;
+
+  // Raw net mutation recorded in stockCards without opening balance
+  const rawNetMutasi = useMemo(() => {
+    return itemMutationsChronological.reduce(
+      (sum, m) => sum + (Number(m.qtyIn) || 0) - (Number(m.qtyOut) || 0),
+      0
+    );
+  }, [itemMutationsChronological]);
+
+  const openingGap = wmsStock - rawNetMutasi;
+  const hasOpeningBalance = itemMutationsChronological.length > 0 && openingGap > 0;
+
   // Compute calculated ledger rows with Running Balance (Sisa)
   const ledgerRows = useMemo(() => {
-    let runningBalance = 0;
+    let runningBalance = hasOpeningBalance ? openingGap : 0;
 
-    return itemMutationsChronological.map((m) => {
+    const rows: Array<{
+      id: string;
+      rawDate: string;
+      displayDate: string;
+      noNota: string;
+      keterangan: string;
+      masuk: number | null;
+      keluar: number | null;
+      sisa: number;
+      isBelowMin: boolean;
+      operator: string;
+      isVirtualOpening?: boolean;
+    }> = [];
+
+    if (hasOpeningBalance) {
+      rows.push({
+        id: 'virtual-saldo-awal',
+        rawDate: '',
+        displayDate: 'AWAL',
+        noNota: 'SALDO-AWAL',
+        keterangan: 'Saldo Awal Stok WMS (sebelum mutasi kartu tercatat)',
+        masuk: openingGap,
+        keluar: null,
+        sisa: openingGap,
+        isBelowMin: openingGap <= selectedItemBranchMin,
+        operator: 'Sistem WMS',
+        isVirtualOpening: true,
+      });
+    }
+
+    itemMutationsChronological.forEach((m) => {
       const masuk = Number(m.qtyIn) || 0;
       const keluar = Number(m.qtyOut) || 0;
 
@@ -156,7 +199,7 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
 
       const isBelowMin = runningBalance <= selectedItemBranchMin;
 
-      return {
+      rows.push({
         id: m.id,
         rawDate: m.date,
         displayDate: formattedDate,
@@ -167,21 +210,23 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
         sisa: runningBalance,
         isBelowMin,
         operator: m.operator,
-      };
+      });
     });
-  }, [itemMutationsChronological, selectedItemBranchMin]);
+
+    return rows;
+  }, [itemMutationsChronological, selectedItemBranchMin, hasOpeningBalance, openingGap]);
 
   // Calculate totals
   const totalMasuk = ledgerRows.reduce((sum, r) => sum + (r.masuk || 0), 0);
   const totalKeluar = ledgerRows.reduce((sum, r) => sum + (r.keluar || 0), 0);
-  const currentSisa = ledgerRows.length > 0 ? ledgerRows[ledgerRows.length - 1].sisa : (selectedItem?.stock[activeWarehouse] || 0);
+  const currentSisa = ledgerRows.length > 0 ? ledgerRows[ledgerRows.length - 1].sisa : wmsStock;
+  const hasStockMismatch = currentSisa !== wmsStock;
 
   // Check if current item has reached or dropped below threshold
   const isCurrentItemLowStock = useMemo(() => {
     if (!selectedItem) return false;
-    const whStock = selectedItem.stock[activeWarehouse] || 0;
-    return whStock <= selectedItemBranchMin || currentSisa <= selectedItemBranchMin;
-  }, [selectedItem, activeWarehouse, currentSisa, selectedItemBranchMin]);
+    return wmsStock <= selectedItemBranchMin || currentSisa <= selectedItemBranchMin;
+  }, [selectedItem, wmsStock, currentSisa, selectedItemBranchMin]);
 
   // Filter ledger rows by in-card search while preserving true historical Sisa
   const filteredLedgerRows = useMemo(() => {
@@ -209,7 +254,10 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
   // Fill remaining rows up to 25 lines per page to match physical Kartu Stock sheet
   const blankLinesCount = Math.max(
     0,
-    ROWS_PER_PAGE - paginatedRows.length - (filteredLedgerRows.length === 0 && ledgerSearchQuery.trim() ? 1 : 0)
+    ROWS_PER_PAGE -
+      paginatedRows.length -
+      (filteredLedgerRows.length === 0 && ledgerSearchQuery.trim() ? 1 : 0) -
+      (hasStockMismatch ? 1 : 0)
   );
 
   // Handle letter click in top alphabet bar
@@ -1012,11 +1060,29 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
                     </td>
                   </tr>
                 )}
+                {hasStockMismatch && (
+                  <tr className="bg-amber-100/90 border-b border-amber-400">
+                    <td colSpan={6} className="py-1.5 px-3 text-[11px] font-semibold text-amber-950">
+                      <div className="flex items-center justify-between gap-2">
+                        <span>
+                          ℹ️ Sisa mutasi kartu ({currentSisa} {selectedItem?.unit}) berbeda dengan Saldo Sistem WMS ({wmsStock} {selectedItem?.unit}).
+                        </span>
+                        <span className="font-mono font-bold shrink-0">
+                          Saldo WMS: {wmsStock}
+                        </span>
+                      </div>
+                    </td>
+                  </tr>
+                )}
                 {paginatedRows.map((row) => (
                   <tr
                     key={row.id}
                     className={`hover:bg-white/40 transition-colors text-[11px] sm:text-xs ${
-                      row.isBelowMin ? 'bg-red-500/10 font-medium' : ''
+                      row.isVirtualOpening
+                        ? 'bg-sky-100/75 font-semibold'
+                        : row.isBelowMin
+                        ? 'bg-red-500/10 font-medium'
+                        : ''
                     }`}
                   >
                     {/* Tgl. */}
@@ -1219,6 +1285,15 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
               }`}
             >
               {currentSisa} {selectedItem?.unit}
+            </span>
+            <span
+              className={`block text-[9px] font-bold ${
+                hasStockMismatch ? 'text-amber-800' : 'text-emerald-800'
+              }`}
+            >
+              {hasStockMismatch
+                ? `Saldo Sistem WMS: ${wmsStock} ${selectedItem?.unit}`
+                : `✓ Sinkron dengan Saldo WMS (${wmsStock} ${selectedItem?.unit})`}
             </span>
             {isCurrentItemLowStock && (
               <span className="block text-[9px] text-red-600 font-bold">

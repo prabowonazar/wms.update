@@ -29,6 +29,7 @@ interface OutboundTabProps {
   outboundOrders: OutboundOrder[];
   onSaveOutboundOrders: (orders: OutboundOrder[]) => void;
   onConfirmOutboundDispatch: (order: OutboundOrder) => void;
+  onDeleteOutboundOrder: (order: OutboundOrder) => void;
   onLinkItemBarcode?: (sku: string, barcode: string) => void;
   activeWarehouse: WarehouseLocation;
   activeUser: WarehouseUser;
@@ -42,6 +43,7 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   outboundOrders,
   onSaveOutboundOrders,
   onConfirmOutboundDispatch,
+  onDeleteOutboundOrder,
   onLinkItemBarcode,
   activeWarehouse,
   activeUser,
@@ -55,7 +57,10 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   );
 
   useEffect(() => {
-    if (outboundOrders.length === 0) return;
+    if (outboundOrders.length === 0) {
+      if (activeOrderId !== '') setActiveOrderId('');
+      return;
+    }
     const exists = outboundOrders.some((o) => o.id === activeOrderId);
     if (!exists) {
       const preferred =
@@ -82,9 +87,10 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
   // Manual catalog search to add item to DO
   const [catalogSearch, setCatalogSearch] = useState('');
 
-  // Inline dispatch & clear items confirmation (avoids iframe confirm issues)
+  // Inline dispatch, clear items & delete DO confirmation (avoids iframe confirm issues)
   const [confirmingDispatch, setConfirmingDispatch] = useState(false);
   const [confirmingClearItems, setConfirmingClearItems] = useState(false);
+  const [confirmingDeleteOrderId, setConfirmingDeleteOrderId] = useState<string | null>(null);
 
   // New DO modal
   const [isCreatingDO, setIsCreatingDO] = useState(false);
@@ -411,7 +417,23 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
     setLastScannedSku(null);
     setLastScannedItemName(null);
     setLinkingScanSku(null);
+    setConfirmingClearItems(false);
+    setConfirmingDispatch(false);
+    setConfirmingDeleteOrderId(null);
     setShowScanner(true);
+    soundService.playSuccessChime();
+  };
+
+  const handleConfirmDeleteActiveOrder = () => {
+    if (!activeOrder || activeOrder.status === 'dispatched') return;
+    onDeleteOutboundOrder(activeOrder);
+    setConfirmingDeleteOrderId(null);
+    setConfirmingClearItems(false);
+    setConfirmingDispatch(false);
+    setLastScannedSku(null);
+    setLastScannedItemName(null);
+    setLinkingScanSku(null);
+    setStockWarningMsg(null);
     soundService.playSuccessChime();
   };
 
@@ -587,6 +609,9 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                 setLastScannedItemName(null);
                 setLinkingScanSku(null);
                 setStockWarningMsg(null);
+                setConfirmingClearItems(false);
+                setConfirmingDispatch(false);
+                setConfirmingDeleteOrderId(null);
               }}
               className={`px-3 py-2 rounded-2xl text-left border shrink-0 transition-all cursor-pointer ${
                 activeOrder?.id === order.id
@@ -670,6 +695,48 @@ export const OutboundTab: React.FC<OutboundTabProps> = ({
                 }}
               />
             </div>
+
+            {/* Delete non-dispatched DO action */}
+            {activeOrder.status !== 'dispatched' && (
+              <div className="pt-1.5 border-t border-zinc-200/70 flex items-center justify-between gap-2 flex-wrap">
+                {confirmingDeleteOrderId === activeOrder.id ? (
+                  <div className="w-full flex items-center justify-between gap-2 bg-red-50 border border-red-200 rounded-xl px-2.5 py-2 animate-in fade-in">
+                    <span className="text-[11px] font-bold text-red-700">
+                      Hapus dokumen DO <span className="font-mono">{activeOrder.doNumber}</span> dari daftar?
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmingDeleteOrderId(null)}
+                        className="px-2.5 py-1 text-[11px] font-bold text-zinc-700 bg-white border border-zinc-200 hover:bg-zinc-100 rounded-lg cursor-pointer"
+                      >
+                        Batal
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleConfirmDeleteActiveOrder}
+                        className="px-2.5 py-1 text-[11px] font-bold text-white bg-red-600 hover:bg-red-700 rounded-lg cursor-pointer"
+                      >
+                        Ya, Hapus
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <span className="text-[10px] text-zinc-500">
+                      Dokumen DO berstatus <strong className="text-amber-700">PICKING</strong> dapat dihapus jika batal.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmingDeleteOrderId(activeOrder.id)}
+                      className="text-[11px] font-bold text-red-600 hover:text-red-700 bg-white hover:bg-red-50 border border-red-200 px-2.5 py-1 rounded-xl flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                    >
+                      <Trash2 className="w-3 h-3" /> Hapus DO
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           !isCreatingDO && (

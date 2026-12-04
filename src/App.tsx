@@ -15,6 +15,7 @@ import {
   InventoryItem,
   ScanLog,
   OpnameSession,
+  OpnameItemCount,
   InboundOrder,
   OutboundOrder,
   StockCardEntry,
@@ -45,6 +46,7 @@ import {
   syncInboundOrderToCloud,
   deleteInboundOrderFromCloud,
   syncOutboundOrderToCloud,
+  deleteOutboundOrderFromCloud,
   syncStockCardsToCloud,
   syncSpreadsheetSettingsToCloud,
   syncQueueItemsToCloud,
@@ -433,6 +435,18 @@ export default function App() {
           onOutboundOrders: (orders) => {
             const now = Date.now();
             const baselineKey = 'scangudang_suppressed_do_baselines_v1';
+            const deletedDoKey = `scangudang_deleted_do_ids_v1_${user.uid}`;
+            let deletedIds = new Set<string>();
+            try {
+              const rawDeleted = localStorage.getItem(deletedDoKey);
+              if (rawDeleted) {
+                const parsed = JSON.parse(rawDeleted) as string[];
+                if (Array.isArray(parsed)) deletedIds = new Set(parsed);
+              }
+            } catch {
+              deletedIds = new Set<string>();
+            }
+
             let baselines: Record<string, string> = {};
             try {
               const raw = localStorage.getItem(baselineKey);
@@ -441,12 +455,15 @@ export default function App() {
               baselines = {};
             }
 
+            const visibleOrders = orders.filter((cloudOrd) => !deletedIds.has(cloudOrd.id));
+
             if (
               typeof window !== 'undefined' &&
+              visibleOrders.length > 0 &&
               localStorage.getItem('scangudang_clear_cloud_picking_do_v2') !== '1'
             ) {
               localStorage.setItem('scangudang_clear_cloud_picking_do_v2', '1');
-              orders.forEach((cloudOrd) => {
+              visibleOrders.forEach((cloudOrd) => {
                 if (cloudOrd.status !== 'dispatched' && cloudOrd.items.length > 0) {
                   baselines[cloudOrd.id] = JSON.stringify(cloudOrd.items);
                 }
@@ -458,7 +475,7 @@ export default function App() {
               }
             }
 
-            const normalizedOrders = orders.map((cloudOrd) => {
+            const normalizedOrders = visibleOrders.map((cloudOrd) => {
               if (
                 cloudOrd.status !== 'dispatched' &&
                 baselines[cloudOrd.id] &&
@@ -930,10 +947,24 @@ export default function App() {
     }
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const changedInventoryItems: InventoryItem[] = [];
+    const liveStockMap = new Map(
+      inventory.map((inv) => [inv.sku, inv.stock[session.warehouse] || 0])
+    );
 
-    // 1. Update Inventory stock
+    const normalizedItems: OpnameItemCount[] = session.items.map((it) => {
+      const liveSysStock = liveStockMap.has(it.sku)
+        ? liveStockMap.get(it.sku)!
+        : it.systemStock;
+      return {
+        ...it,
+        systemStock: liveSysStock,
+        difference: it.physicalCount - liveSysStock,
+      };
+    });
+
+    // 1. Update Inventory stock only for counted/scanned items
     const updatedInventory = inventory.map((inv) => {
-      const counted = session.items.find((it) => it.sku === inv.sku);
+      const counted = normalizedItems.find((it) => it.sku === inv.sku);
       if (counted && counted.lastScannedAt) {
         const nextInv = {
           ...inv,
@@ -950,10 +981,10 @@ export default function App() {
     setInventory(updatedInventory);
     StorageService.saveInventory(updatedInventory);
 
-    // 2. Generate stock card entries for variances
+    // 2. Generate stock card entries ONLY for counted/scanned variances
     const newCardEntries: StockCardEntry[] = [];
-    session.items.forEach((item) => {
-      if (item.difference !== 0) {
+    normalizedItems.forEach((item) => {
+      if (item.lastScannedAt && item.difference !== 0) {
         newCardEntries.push({
           id: 'sc-opn-' + Date.now() + '-' + item.sku,
           date: now,
@@ -978,6 +1009,7 @@ export default function App() {
     // 3. Mark session completed
     const completedSession: OpnameSession = {
       ...session,
+      items: normalizedItems,
       status: 'completed',
       completedAt: now,
       approvedBy: activeUser?.name || 'Supervisor Gudang',
@@ -995,7 +1027,9 @@ export default function App() {
       referenceNo: session.code,
       sku: 'ALL_BATCH',
       name: session.title,
-      quantity: session.items.reduce((acc, it) => acc + Math.abs(it.difference), 0),
+      quantity: normalizedItems
+        .filter((it) => it.lastScannedAt)
+        .reduce((acc, it) => acc + Math.abs(it.difference), 0),
       warehouse: session.warehouse,
       operator: activeUser?.name || 'Supervisor',
       timestamp: now,
@@ -1015,12 +1049,16 @@ export default function App() {
       if (newCardEntries.length > 0) {
         await syncStockCardsToCloud(uid, newCardEntries);
       }
-      await syncOpnameSessionToCloud(uid, completedSession, []);
+      const syncedCounts = normalizedItems.filter((it) => Boolean(it.lastScannedAt));
+      await syncOpnameSessionToCloud(uid, completedSession, syncedCounts);
       await syncQueueItemsToCloud(uid, [queueItem], false);
     });
 
     confetti({ particleCount: 60, spread: 60, origin: { y: 0.7 } });
-    alert(`Hasil opname ${session.code} berhasil diterapkan ke Saldo Stok dan Kartu Stok!`);
+    setCloudSuccessMsg(
+      `Hasil opname ${session.code} berhasil diterapkan ke Saldo Stok dan Kartu Stok!`
+    );
+    setTimeout(() => setCloudSuccessMsg(null), 4000);
   };
 
   // Inbound Handlers (Fase 2)
@@ -1259,6 +1297,41 @@ export default function App() {
       if (!prev || JSON.stringify(prev) !== JSON.stringify(ord)) {
         runCloudTask((uid) => syncOutboundOrderToCloud(uid, ord));
       }
+    });
+  };
+
+  const handleDeleteOutboundOrder = (order: OutboundOrder) => {
+    if (order.status === 'dispatched') return;
+    if (!allowedWarehouses.includes(order.warehouse)) {
+      soundService.playErrorBuzz();
+      setCloudError(
+        `Akses ditolak: ${activeUser?.name || 'Operator'} tidak berhak menghapus DO di ${order.warehouse}.`
+      );
+      return;
+    }
+
+    outboundDirtyUntilRef.current.delete(order.id);
+    const activeUid = auth.currentUser?.uid || cloudUser?.uid;
+    if (activeUid) {
+      const deletedDoKey = `scangudang_deleted_do_ids_v1_${activeUid}`;
+      try {
+        const raw = localStorage.getItem(deletedDoKey);
+        const existing = raw ? (JSON.parse(raw) as string[]) : [];
+        const nextIds = Array.from(
+          new Set([order.id, ...(Array.isArray(existing) ? existing : [])])
+        ).slice(0, 200);
+        localStorage.setItem(deletedDoKey, JSON.stringify(nextIds));
+      } catch {
+        // ignore storage errors
+      }
+    }
+
+    const remaining = outboundOrders.filter((o) => o.id !== order.id);
+    setOutboundOrders(remaining);
+    StorageService.saveOutboundOrders(remaining);
+
+    runCloudTask(async (uid) => {
+      await deleteOutboundOrderFromCloud(uid, order.id);
     });
   };
 
@@ -1629,6 +1702,7 @@ export default function App() {
             activeUser={activeUser || users[0]}
             onOpenTestBarcodes={() => setIsBarcodeHelperOpen(true)}
             onApplyOpnameAdjustment={handleApplyOpnameAdjustment}
+            onOpenStockCard={() => setActiveTab('stock_card')}
             externalBarcodeToScan={externalBarcodeToScan}
             onClearExternalBarcode={() => setExternalBarcodeToScan(null)}
           />
@@ -1663,6 +1737,7 @@ export default function App() {
             outboundOrders={outboundOrders}
             onSaveOutboundOrders={handleSaveOutboundOrders}
             onConfirmOutboundDispatch={handleConfirmOutboundDispatch}
+            onDeleteOutboundOrder={handleDeleteOutboundOrder}
             onLinkItemBarcode={(sku, barcode) => {
               const updated = inventory.map((item) =>
                 item.sku === sku ? { ...item, barcode } : item

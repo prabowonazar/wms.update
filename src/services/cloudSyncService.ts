@@ -1196,6 +1196,36 @@ export async function syncOutboundOrderToCloud(
   await nextTask;
 }
 
+export async function deleteOutboundOrderFromCloud(uid: string, orderId: string): Promise<boolean> {
+  const safeId = toSafeDocId(orderId);
+  const queueKey = `${uid}_${safeId}`;
+  const prevTask = outboundWriteQueues.get(queueKey) || Promise.resolve();
+  let deleted = false;
+
+  const nextTask = prevTask
+    .catch(() => {})
+    .then(async () => {
+      const path = `users/${uid}/outbound_orders/${safeId}`;
+      try {
+        await deleteDoc(doc(db, 'users', uid, 'outbound_orders', safeId));
+        getSet(knownOutboundDocs, uid).delete(safeId);
+        cachedOutboundData.delete(queueKey);
+        deleted = true;
+      } catch (error) {
+        const errCode = (error as { code?: string })?.code;
+        if (errCode === 'permission-denied') {
+          deleted = false;
+          return;
+        }
+        handleFirestoreError(error, OperationType.DELETE, path);
+      }
+    });
+
+  outboundWriteQueues.set(queueKey, nextTask);
+  await nextTask;
+  return deleted;
+}
+
 const VALID_STOCK_CARD_TYPES = new Set<StockCardEntry['transactionType']>([
   'GR',
   'DO',
