@@ -1,0 +1,27 @@
+import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+// Redirect Maven Central to Google's official GCS Maven Central mirror to avoid HTTP 429 rate limits on shared CI runners.
+def gcsMirror = 'https://maven-central.storage-download.googleapis.com/maven2'
+
+def rewriteMavenCentral = { repos ->
+  repos.all { repo ->
+    if (repo instanceof MavenArtifactRepository) {
+      def url = repo.url != null ? repo.url.toString() : ''
+      if (url.startsWith('https://repo.maven.apache.org/maven2') || url.startsWith('https://repo1.maven.org/maven2')) {
+        repo.url = uri(gcsMirror)
+      }
+    }
+  }
+}
+
+gradle.beforeSettings { settings ->
+  rewriteMavenCentral(settings.pluginManagement.repositories)
+  rewriteMavenCentral(settings.dependencyResolutionManagement.repositories)
+}
+
+allprojects {
+  buildscript {
+    rewriteMavenCentral(repositories)
+  }
+  rewriteMavenCentral(repositories)
+}

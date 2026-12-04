@@ -45,6 +45,11 @@ jobs:
           fi
           npx cap sync android
 
+      - name: Setup Gradle Cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: true
+
       - name: Configure Android Camera Permission & Runtime Prompt
         run: node .github/scripts/patch-android-permissions.cjs
 
@@ -52,7 +57,7 @@ jobs:
         run: |
           cd android
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleDebug --no-daemon --max-workers=2 --init-script ../.github/scripts/gradle-maven-mirror.gradle -Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=60000
 
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
