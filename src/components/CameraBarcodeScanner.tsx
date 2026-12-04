@@ -41,6 +41,7 @@ interface CameraBarcodeScannerProps {
   isScanning: boolean;
   onClose?: () => void;
   onOpenTestBarcodes?: () => void;
+  scanFeedback?: string | null;
 }
 
 interface DetectedCamera {
@@ -102,6 +103,7 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
   isScanning,
   onClose,
   onOpenTestBarcodes,
+  scanFeedback,
 }) => {
   const [cameraActive, setCameraActive] = useState<boolean>(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -796,14 +798,21 @@ export const CameraBarcodeScanner: React.FC<CameraBarcodeScannerProps> = ({
                 </span>
               </div>
             ) : lastScannedFlash ? (
-              <div className="bg-zinc-950/95 border border-[#C6F232] text-[#C6F232] px-3 py-1.5 rounded-xl flex items-center gap-1.5 shadow-lg animate-in fade-in zoom-in-95">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
-                <span className="text-xs font-mono font-black tracking-wide">
-                  {lastScannedFlash.code}
-                </span>
-                <span className="text-[10px] font-mono bg-[#C6F232]/20 px-1.5 py-0.5 rounded text-[#C6F232]">
-                  {lastScannedFlash.format}
-                </span>
+              <div className="bg-zinc-950/95 border border-[#C6F232] text-[#C6F232] px-3 py-1.5 rounded-xl flex flex-col items-center gap-0.5 shadow-lg animate-in fade-in zoom-in-95 max-w-[92%]">
+                <div className="flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span className="text-xs font-mono font-black tracking-wide truncate max-w-[200px]">
+                    {lastScannedFlash.code}
+                  </span>
+                  <span className="text-[10px] font-mono bg-[#C6F232]/20 px-1.5 py-0.5 rounded text-[#C6F232]">
+                    {lastScannedFlash.format}
+                  </span>
+                </div>
+                {scanFeedback && (
+                  <span className="text-[10px] font-sans font-bold text-white truncate max-w-[260px]">
+                    {scanFeedback}
+                  </span>
+                )}
               </div>
             ) : verifyingText ? (
               <div className="bg-zinc-950/90 border border-amber-400/80 text-amber-300 px-3 py-1 rounded-xl flex items-center gap-1.5 shadow-md">

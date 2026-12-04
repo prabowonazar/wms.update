@@ -125,6 +125,7 @@ export default function App() {
   const cloudUnsubRef = useRef<(() => void) | null>(null);
   const inboundDirtyUntilRef = useRef<Map<string, number>>(new Map());
   const outboundDirtyUntilRef = useRef<Map<string, number>>(new Map());
+  const opnameDirtyUntilRef = useRef<Map<string, number>>(new Map());
 
   const lockedCloudOperator = useMemo(
     () => isFirebaseUserBranchLocked(cloudUser, users),
@@ -347,8 +348,42 @@ export default function App() {
             StorageService.saveScanLogs(logs);
           },
           onOpnameSessions: (sessions) => {
-            setOpnameSessions(sessions);
-            StorageService.saveOpnameSessions(sessions);
+            const now = Date.now();
+            setOpnameSessions((prevSessions) => {
+              const prevMap = new Map(prevSessions.map((s) => [s.id, s]));
+              const merged = sessions.map((cloudSess) => {
+                const dirtyUntil = opnameDirtyUntilRef.current.get(cloudSess.id) || 0;
+                const localSess = prevMap.get(cloudSess.id);
+                if (localSess && now < dirtyUntil) {
+                  return localSess;
+                }
+                if (localSess && cloudSess.status === 'active') {
+                  // Preserve unlinked local SCAN- items (excluded from Firestore counts) and any locally counted items not yet reflected
+                  const cloudSkus = new Set(cloudSess.items.map((it) => it.sku));
+                  const localPreserved = localSess.items.filter(
+                    (it) =>
+                      !cloudSkus.has(it.sku) &&
+                      (it.sku.startsWith('SCAN-') || Boolean(it.lastScannedAt))
+                  );
+                  if (localPreserved.length > 0) {
+                    return {
+                      ...cloudSess,
+                      items: [...localPreserved, ...cloudSess.items],
+                    };
+                  }
+                }
+                return cloudSess;
+              });
+              const cloudIds = new Set(sessions.map((s) => s.id));
+              const pendingLocalOnly = prevSessions.filter((localSess) => {
+                if (cloudIds.has(localSess.id)) return false;
+                const dirtyUntil = opnameDirtyUntilRef.current.get(localSess.id) || 0;
+                return now < dirtyUntil;
+              });
+              const finalSessions = [...pendingLocalOnly, ...merged];
+              StorageService.saveOpnameSessions(finalSessions);
+              return finalSessions;
+            });
           },
           onInboundOrders: (orders) => {
             const now = Date.now();
@@ -915,6 +950,14 @@ export default function App() {
   // Stock Opname Handlers (Fase 1)
   const handleSaveOpnameSessions = (sessions: OpnameSession[]) => {
     const prevMap = new Map(opnameSessions.map((s) => [s.id, s]));
+    const dirtyDeadline = Date.now() + 5000;
+    sessions.forEach((sess) => {
+      const prev = prevMap.get(sess.id);
+      if (!prev || JSON.stringify(prev) !== JSON.stringify(sess)) {
+        opnameDirtyUntilRef.current.set(sess.id, dirtyDeadline);
+      }
+    });
+
     setOpnameSessions(sessions);
     StorageService.saveOpnameSessions(sessions);
 
@@ -924,6 +967,7 @@ export default function App() {
       if (!prev || JSON.stringify(prev) !== JSON.stringify(sess)) {
         const prevCountMap = new Map((prev?.items || []).map((it) => [it.sku, it]));
         const changedCounts = sess.items.filter((it) => {
+          if (it.sku.startsWith('SCAN-')) return false;
           const p = prevCountMap.get(it.sku);
           if (!p) return Boolean(it.lastScannedAt) || it.physicalCount > 0;
           return (
@@ -945,6 +989,7 @@ export default function App() {
       );
       return;
     }
+    opnameDirtyUntilRef.current.set(session.id, Date.now() + 5000);
     const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
     const changedInventoryItems: InventoryItem[] = [];
     const liveStockMap = new Map(
@@ -1703,6 +1748,14 @@ export default function App() {
             onOpenTestBarcodes={() => setIsBarcodeHelperOpen(true)}
             onApplyOpnameAdjustment={handleApplyOpnameAdjustment}
             onOpenStockCard={() => setActiveTab('stock_card')}
+            onLinkItemBarcode={(sku, barcode) => {
+              const updated = inventory.map((item) =>
+                item.sku === sku ? { ...item, barcode } : item
+              );
+              syncInventoryDiff(inventory, updated);
+              setInventory(updated);
+              StorageService.saveInventory(updated);
+            }}
             externalBarcodeToScan={externalBarcodeToScan}
             onClearExternalBarcode={() => setExternalBarcodeToScan(null)}
           />

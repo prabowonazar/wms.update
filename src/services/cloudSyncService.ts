@@ -602,6 +602,7 @@ export async function syncOpnameSessionToCloud(
   const initialWriteStatus = deferCompletedStatus ? 'active' : safeStatus;
 
   let wroteHeader = false;
+  let createdHeaderInFirstBatch = false;
   try {
     if (knownSess.has(safeSessionId)) {
       const existingData = existingCtx?.sessionData;
@@ -622,7 +623,7 @@ export async function syncOpnameSessionToCloud(
         await updateDoc(ref, updatePayload);
         wroteHeader = true;
       }
-    } else {
+    } else if (counts.length === 0) {
       const createPayload: Record<string, unknown> = {
         ownerId: uid,
         id: safeSessionId,
@@ -643,6 +644,8 @@ export async function syncOpnameSessionToCloud(
       await setDoc(ref, createPayload);
       knownSess.add(safeSessionId);
       wroteHeader = true;
+    } else {
+      createdHeaderInFirstBatch = true;
     }
   } catch (error) {
     handleFirestoreError(error, wroteHeader ? OperationType.WRITE : OperationType.WRITE, sessionPath);
@@ -650,11 +653,32 @@ export async function syncOpnameSessionToCloud(
 
   try {
     if (counts.length > 0) {
-      const CHUNK = 300;
+      const CHUNK = 299;
       for (let i = 0; i < counts.length; i += CHUNK) {
         const slice = counts.slice(i, i + CHUNK);
         const batch = writeBatch(db);
         let batchOps = 0;
+        if (i === 0 && createdHeaderInFirstBatch) {
+          const createPayload: Record<string, unknown> = {
+            ownerId: uid,
+            id: safeSessionId,
+            code: clampStr(session.code, 64, safeSessionId),
+            title: clampStr(session.title, 200, 'Stock Opname'),
+            warehouse: sanitizeWarehouse(session.warehouse),
+            targetBinZone: clampStr(session.targetBinZone, 120, 'Zona A'),
+            status: initialWriteStatus,
+            createdAtStr: clampStr(session.createdAt, 40),
+            operatorName: clampStr(session.operatorName, 100, 'Operator'),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          if (!deferCompletedStatus) {
+            if (session.completedAt) createPayload.completedAtStr = clampStr(session.completedAt, 40);
+            if (session.approvedBy) createPayload.approvedBy = clampStr(session.approvedBy, 100);
+          }
+          batch.set(ref, createPayload);
+          batchOps++;
+        }
         for (const item of slice) {
           const countId = inventoryDocId(item.sku || 'SKU');
           const countRef = doc(db, 'users', uid, 'opname_sessions', safeSessionId, 'counts', countId);
@@ -713,6 +737,9 @@ export async function syncOpnameSessionToCloud(
         }
         if (batchOps > 0) {
           await batch.commit();
+          if (i === 0 && createdHeaderInFirstBatch) {
+            knownSess.add(safeSessionId);
+          }
         }
       }
     }

@@ -22,6 +22,7 @@ import {
   Search,
   History,
   BookOpenCheck,
+  Link2,
 } from 'lucide-react';
 import { soundService } from '../../utils/audio';
 
@@ -34,9 +35,31 @@ interface StockOpnameTabProps {
   onOpenTestBarcodes: () => void;
   onApplyOpnameAdjustment: (session: OpnameSession) => void;
   onOpenStockCard?: () => void;
+  onLinkItemBarcode?: (sku: string, barcode: string) => void;
   externalBarcodeToScan?: string | null;
   onClearExternalBarcode?: () => void;
 }
+
+const matchesBarcode = (a?: string, b?: string): boolean => {
+  const sa = (a || '').trim().toLowerCase();
+  const sb = (b || '').trim().toLowerCase();
+  if (!sa || !sb) return false;
+  if (sa === sb) return true;
+  if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+    const stripA = sa.replace(/^0+/, '');
+    const stripB = sb.replace(/^0+/, '');
+    if (stripA !== '' && stripA === stripB) return true;
+  }
+  const partsA = sa
+    .split(/[\/|]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 3);
+  const partsB = sb
+    .split(/[\/|]+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 3);
+  return partsA.some((pa) => pa === sb) || partsB.some((pb) => pb === sa);
+};
 
 export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   inventory,
@@ -47,6 +70,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   onOpenTestBarcodes,
   onApplyOpnameAdjustment,
   onOpenStockCard,
+  onLinkItemBarcode,
   externalBarcodeToScan,
   onClearExternalBarcode,
 }) => {
@@ -55,7 +79,10 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
     opnameSessions.find((s) => s.status === 'active')?.id || opnameSessions[0]?.id || ''
   );
 
-  const activeSession = opnameSessions.find((s) => s.id === activeSessionId) || opnameSessions[0];
+  const activeSession =
+    opnameSessions.find((s) => s.id === activeSessionId) ||
+    opnameSessions.find((s) => s.status === 'active') ||
+    opnameSessions[0];
   const isSessionCompleted = activeSession?.status === 'completed';
 
   // Camera scanner visibility
@@ -64,7 +91,12 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   // Active item SKU being counted
   const [selectedSku, setSelectedSku] = useState<string>('');
   const [scanNotice, setScanNotice] = useState<string | null>(null);
+  const [lastScannedBanner, setLastScannedBanner] = useState<string | null>(null);
   const [confirmFinishSession, setConfirmFinishSession] = useState<boolean>(false);
+
+  // Link unlinked scanned barcode to a master product
+  const [linkingScanSku, setLinkingScanSku] = useState<string | null>(null);
+  const [linkSearchQuery, setLinkSearchQuery] = useState<string>('');
 
   // Filter & search for items / reconciliation results
   const [itemFilter, setItemFilter] = useState<'all' | 'counted' | 'variance' | 'match'>('all');
@@ -77,6 +109,8 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
 
   // Rapid continuous scan mode (each scan increments count by 1 automatically)
   const [rapidIncrementMode, setRapidIncrementMode] = useState(true);
+
+  const prevSessionIdRef = React.useRef<string>('');
 
   // Live WMS stock lookup for the session's warehouse so Saldo Sistem never drifts from Master/Kartu Stok
   const liveInventoryStockBySku = useMemo(() => {
@@ -91,7 +125,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
   const resolvedSessionItems = useMemo(() => {
     if (!activeSession) return [];
     if (activeSession.status === 'completed') return activeSession.items;
-    return activeSession.items.map((it) => {
+    const baseItems = activeSession.items.map((it) => {
       const liveStock = liveInventoryStockBySku.has(it.sku)
         ? liveInventoryStockBySku.get(it.sku)!
         : it.systemStock;
@@ -101,19 +135,51 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
         difference: it.physicalCount - liveStock,
       };
     });
-  }, [activeSession, liveInventoryStockBySku]);
+    const existingSkus = new Set(baseItems.map((it) => it.sku));
+    const targetWarehouse = activeSession.warehouse || activeWarehouse;
+    const missingInventoryItems: OpnameItemCount[] = inventory
+      .filter((inv) => !existingSkus.has(inv.sku))
+      .map((inv) => {
+        const liveSys = inv.stock[targetWarehouse] || 0;
+        return {
+          sku: inv.sku,
+          barcode: inv.barcode,
+          name: inv.name,
+          binLocation: inv.defaultBin,
+          systemStock: liveSys,
+          physicalCount: 0,
+          difference: -liveSys,
+          costPrice: inv.costPrice,
+        };
+      });
+    return [...baseItems, ...missingInventoryItems];
+  }, [activeSession, liveInventoryStockBySku, inventory, activeWarehouse]);
 
   const activeItemCount = useMemo(() => {
     if (resolvedSessionItems.length === 0) return null;
     return resolvedSessionItems.find((it) => it.sku === selectedSku) || resolvedSessionItems[0];
   }, [resolvedSessionItems, selectedSku]);
 
-  // Select initial item & sensible filter when session opens or switches
+  // Select initial item only when session switches or no item is selected yet
   useEffect(() => {
-    if (resolvedSessionItems.length > 0 && (!selectedSku || !resolvedSessionItems.some((it) => it.sku === selectedSku))) {
+    const currentSessId = activeSession?.id || '';
+    const sessionChanged = prevSessionIdRef.current !== currentSessId;
+    if (sessionChanged) {
+      prevSessionIdRef.current = currentSessId;
+      setConfirmFinishSession(false);
+      setLastScannedBanner(null);
+      setLinkingScanSku(null);
+      setLinkSearchQuery('');
+      if (resolvedSessionItems.length > 0) {
+        setSelectedSku(resolvedSessionItems[0].sku);
+      } else {
+        setSelectedSku('');
+      }
+      return;
+    }
+    if (!selectedSku && resolvedSessionItems.length > 0) {
       setSelectedSku(resolvedSessionItems[0].sku);
     }
-    setConfirmFinishSession(false);
   }, [activeSession?.id, resolvedSessionItems, selectedSku]);
 
   useEffect(() => {
@@ -127,70 +193,174 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
     }
   }, [activeSession?.id, activeSession?.status]);
 
+  const buildFreshOpnameSession = (customTitle?: string, customZone?: string): OpnameSession => {
+    const title =
+      customTitle?.trim() ||
+      `Opname ${activeWarehouse} - ${new Date().toLocaleDateString('id-ID')}`;
+    return {
+      id: 'opname-' + Date.now(),
+      code: `OPN-${new Date().getFullYear()}-${Math.floor(Math.random() * 900 + 100)}`,
+      title,
+      warehouse: activeWarehouse,
+      targetBinZone: customZone || newSessionZone,
+      status: 'active',
+      createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      operatorName: activeUser.name,
+      items: inventory.map((inv) => ({
+        sku: inv.sku,
+        barcode: inv.barcode,
+        name: inv.name,
+        binLocation: inv.defaultBin,
+        systemStock: inv.stock[activeWarehouse] || 0,
+        physicalCount: 0,
+        difference: -(inv.stock[activeWarehouse] || 0),
+        costPrice: inv.costPrice,
+      })),
+    };
+  };
+
   // Handle barcode scanned during opname
   const handleBarcodeDecoded = (code: string) => {
-    if (!activeSession || activeSession.status === 'completed') return;
-    const normalized = code.trim().toLowerCase();
+    const rawTrimmed = code.trim();
+    if (!rawTrimmed) return;
     setScanNotice(null);
 
-    // Find in resolved session items
-    const target = resolvedSessionItems.find(
-      (item) =>
-        item.barcode.trim().toLowerCase() === normalized ||
-        item.sku.trim().toLowerCase() === normalized
-    );
+    // Ensure an active opname session exists (auto-switch or auto-create if viewing completed/empty)
+    let targetSession = activeSession;
+    let sessionsBase = opnameSessions;
+    let autoCreatedNote = '';
 
-    if (!target) {
-      // Find in master inventory
-      const master = inventory.find(
-        (m) =>
-          m.barcode.trim().toLowerCase() === normalized ||
-          m.sku.trim().toLowerCase() === normalized
-      );
-      if (master) {
-        const liveStock = master.stock[activeSession.warehouse] || 0;
-        const newItemCount: OpnameItemCount = {
-          sku: master.sku,
-          barcode: master.barcode,
-          name: master.name,
-          binLocation: master.defaultBin,
-          systemStock: liveStock,
-          physicalCount: 1,
-          difference: 1 - liveStock,
-          costPrice: master.costPrice,
-          lastScannedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-          notes: 'Item baru ditambahkan saat opname fisik',
-        };
+    if (!targetSession || targetSession.status === 'completed') {
+      const existingActive =
+        opnameSessions.find((s) => s.status === 'active' && s.warehouse === activeWarehouse) ||
+        opnameSessions.find((s) => s.status === 'active');
 
-        const updatedItems = [...resolvedSessionItems, newItemCount];
-        updateSessionItems(updatedItems);
-        setSelectedSku(newItemCount.sku);
-        soundService.playSuccessChime();
-        return;
+      if (existingActive) {
+        targetSession = existingActive;
+        setActiveSessionId(existingActive.id);
       } else {
-        soundService.playErrorBuzz();
-        setScanNotice(`Barcode "${code}" tidak ditemukan di master inventory.`);
-        return;
+        targetSession = buildFreshOpnameSession();
+        sessionsBase = [targetSession, ...opnameSessions];
+        setActiveSessionId(targetSession.id);
+        autoCreatedNote = ` (Sesi baru ${targetSession.code} dibuat otomatis)`;
       }
     }
 
-    // Found in session
-    const nextCount = rapidIncrementMode ? target.physicalCount + 1 : target.physicalCount;
-    const diff = nextCount - target.systemStock;
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const targetWarehouse = targetSession.warehouse;
+    const sessionItemsWithLiveStock: OpnameItemCount[] = targetSession.items.map((it) => {
+      const matchedInv = inventory.find((m) => m.sku === it.sku);
+      const liveSys = matchedInv ? matchedInv.stock[targetWarehouse] || 0 : it.systemStock;
+      return {
+        ...it,
+        systemStock: liveSys,
+        difference: it.physicalCount - liveSys,
+      };
+    });
 
-    const updated = resolvedSessionItems.map((it) =>
-      it.sku === target.sku
-        ? {
-            ...it,
-            physicalCount: nextCount,
-            difference: diff,
-            lastScannedAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-          }
-        : it
+    // 1. Find in session items (supporting leading zero + slash sub-codes)
+    const target = sessionItemsWithLiveStock.find(
+      (item) => matchesBarcode(item.barcode, rawTrimmed) || matchesBarcode(item.sku, rawTrimmed)
     );
 
-    updateSessionItems(updated);
-    setSelectedSku(target.sku);
+    if (target) {
+      const nextCount = rapidIncrementMode
+        ? target.physicalCount + 1
+        : target.lastScannedAt
+        ? target.physicalCount
+        : Math.max(1, target.physicalCount);
+      const diff = nextCount - target.systemStock;
+
+      const updatedItems = sessionItemsWithLiveStock.map((it) =>
+        it.sku === target.sku
+          ? {
+              ...it,
+              physicalCount: nextCount,
+              difference: diff,
+              lastScannedAt: now,
+            }
+          : it
+      );
+
+      onSaveOpnameSessions(
+        sessionsBase.map((s) => (s.id === targetSession.id ? { ...s, items: updatedItems } : s))
+      );
+      setSelectedSku(target.sku);
+      if (itemFilter === 'match' || itemFilter === 'variance') {
+        setItemFilter('counted');
+      }
+      setItemSearchQuery('');
+      setLinkingScanSku(null);
+      setLastScannedBanner(
+        `${target.name} · Fisik: ${nextCount} (Sistem: ${target.systemStock})${autoCreatedNote}`
+      );
+      soundService.playScanBeep();
+      return;
+    }
+
+    // 2. Find in master inventory
+    const master = inventory.find(
+      (m) => matchesBarcode(m.barcode, rawTrimmed) || matchesBarcode(m.sku, rawTrimmed)
+    );
+    if (master) {
+      const liveStock = master.stock[targetWarehouse] || 0;
+      const newItemCount: OpnameItemCount = {
+        sku: master.sku,
+        barcode: master.barcode || rawTrimmed,
+        name: master.name,
+        binLocation: master.defaultBin,
+        systemStock: liveStock,
+        physicalCount: 1,
+        difference: 1 - liveStock,
+        costPrice: master.costPrice,
+        lastScannedAt: now,
+        notes: 'Item ditambahkan saat opname fisik',
+      };
+
+      const updatedItems = [newItemCount, ...sessionItemsWithLiveStock];
+      onSaveOpnameSessions(
+        sessionsBase.map((s) => (s.id === targetSession.id ? { ...s, items: updatedItems } : s))
+      );
+      setSelectedSku(newItemCount.sku);
+      if (itemFilter === 'match' || itemFilter === 'variance') {
+        setItemFilter('counted');
+      }
+      setItemSearchQuery('');
+      setLinkingScanSku(null);
+      setLastScannedBanner(
+        `${master.name} · Fisik: 1 (Sistem: ${liveStock})${autoCreatedNote}`
+      );
+      soundService.playSuccessChime();
+      return;
+    }
+
+    // 3. Barcode belum tertaut ke produk master -> tetap tampilkan langsung di sesi & beri opsi Tautkan Produk!
+    const scanSku = `SCAN-${rawTrimmed.replace(/\s+/g, '').slice(0, 60)}`;
+    const newUnlinkedItem: OpnameItemCount = {
+      sku: scanSku,
+      barcode: rawTrimmed,
+      name: `Item Scan (${rawTrimmed})`,
+      binLocation: 'A-01',
+      systemStock: 0,
+      physicalCount: 1,
+      difference: 1,
+      lastScannedAt: now,
+      notes: 'Barcode belum tertaut — klik Tautkan ke Produk Master',
+    };
+
+    const updatedItems = [newUnlinkedItem, ...sessionItemsWithLiveStock];
+    onSaveOpnameSessions(
+      sessionsBase.map((s) => (s.id === targetSession.id ? { ...s, items: updatedItems } : s))
+    );
+    setSelectedSku(scanSku);
+    if (itemFilter === 'match' || itemFilter === 'variance') {
+      setItemFilter('counted');
+    }
+    setItemSearchQuery('');
+    setLinkingScanSku(scanSku);
+    setLastScannedBanner(
+      `Barcode "${rawTrimmed}" ter-scan (Fisik: 1) — pilih produk master di bawah untuk menautkan.${autoCreatedNote}`
+    );
     soundService.playScanBeep();
   };
 
@@ -207,6 +377,66 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
       s.id === activeSession.id ? { ...s, items } : s
     );
     onSaveOpnameSessions(updatedSessions);
+  };
+
+  const handleLinkScannedItemToProduct = (tempScanSku: string, master: InventoryItem) => {
+    if (!activeSession || activeSession.status === 'completed') return;
+    const scannedRow = resolvedSessionItems.find((it) => it.sku === tempScanSku);
+    if (!scannedRow) return;
+
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const liveStock = master.stock[activeSession.warehouse] || 0;
+    const scannedBarcode = scannedRow.barcode;
+
+    if (onLinkItemBarcode) {
+      onLinkItemBarcode(master.sku, scannedBarcode);
+    }
+
+    const existingMasterIdx = resolvedSessionItems.findIndex((it) => it.sku === master.sku);
+    let updatedItems: OpnameItemCount[];
+
+    if (existingMasterIdx >= 0) {
+      const existingMaster = resolvedSessionItems[existingMasterIdx];
+      const mergedCount = existingMaster.physicalCount + scannedRow.physicalCount;
+      updatedItems = resolvedSessionItems
+        .filter((it) => it.sku !== tempScanSku)
+        .map((it) =>
+          it.sku === master.sku
+            ? {
+                ...it,
+                barcode: scannedBarcode,
+                systemStock: liveStock,
+                physicalCount: mergedCount,
+                difference: mergedCount - liveStock,
+                lastScannedAt: now,
+              }
+            : it
+        );
+    } else {
+      updatedItems = resolvedSessionItems.map((it) =>
+        it.sku === tempScanSku
+          ? {
+              ...it,
+              sku: master.sku,
+              barcode: scannedBarcode,
+              name: master.name,
+              binLocation: master.defaultBin,
+              systemStock: liveStock,
+              difference: it.physicalCount - liveStock,
+              costPrice: master.costPrice,
+              lastScannedAt: now,
+              notes: 'Tertaut dari scan barcode',
+            }
+          : it
+      );
+    }
+
+    updateSessionItems(updatedItems);
+    setSelectedSku(master.sku);
+    setLinkingScanSku(null);
+    setLinkSearchQuery('');
+    setLastScannedBanner(`Tertaut ke ${master.name} (Barcode: ${scannedBarcode})`);
+    soundService.playSuccessChime();
   };
 
   const handleManualCountChange = (newCount: number) => {
@@ -230,27 +460,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
 
   const handleCreateNewSession = (e: React.FormEvent) => {
     e.preventDefault();
-    const title = newSessionTitle.trim() || `Opname ${activeWarehouse} - ${new Date().toLocaleDateString('id-ID')}`;
-    const newSession: OpnameSession = {
-      id: 'opname-' + Date.now(),
-      code: `OPN-${new Date().getFullYear()}-${Math.floor(Math.random() * 900 + 100)}`,
-      title,
-      warehouse: activeWarehouse,
-      targetBinZone: newSessionZone,
-      status: 'active',
-      createdAt: new Date().toISOString().replace('T', ' ').slice(0, 19),
-      operatorName: activeUser.name,
-      items: inventory.map((inv) => ({
-        sku: inv.sku,
-        barcode: inv.barcode,
-        name: inv.name,
-        binLocation: inv.defaultBin,
-        systemStock: inv.stock[activeWarehouse] || 0,
-        physicalCount: 0,
-        difference: -(inv.stock[activeWarehouse] || 0),
-        costPrice: inv.costPrice,
-      })),
-    };
+    const newSession = buildFreshOpnameSession(newSessionTitle, newSessionZone);
 
     onSaveOpnameSessions([newSession, ...opnameSessions]);
     setActiveSessionId(newSession.id);
@@ -258,6 +468,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
     setNewSessionTitle('');
     setConfirmFinishSession(false);
     setScanNotice(null);
+    setLastScannedBanner(null);
     soundService.playSuccessChime();
   };
 
@@ -284,7 +495,7 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
 
   const filteredSessionItems = useMemo(() => {
     const q = itemSearchQuery.trim().toLowerCase();
-    return resolvedSessionItems.filter((it) => {
+    const filtered = resolvedSessionItems.filter((it) => {
       if (itemFilter === 'counted' && !it.lastScannedAt) return false;
       if (itemFilter === 'variance' && (!it.lastScannedAt || it.difference === 0)) return false;
       if (itemFilter === 'match' && (!it.lastScannedAt || it.difference !== 0)) return false;
@@ -297,7 +508,17 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
         it.binLocation.toLowerCase().includes(q)
       );
     });
-  }, [resolvedSessionItems, itemFilter, itemSearchQuery]);
+
+    // Always surface recently scanned items at the top so scanned data appears immediately
+    return [...filtered].sort((a, b) => {
+      const ta = a.lastScannedAt ? Date.parse(a.lastScannedAt.replace(' ', 'T')) || 1 : 0;
+      const tb = b.lastScannedAt ? Date.parse(b.lastScannedAt.replace(' ', 'T')) || 1 : 0;
+      if (tb !== ta) return tb - ta;
+      if (a.sku === selectedSku) return -1;
+      if (b.sku === selectedSku) return 1;
+      return 0;
+    });
+  }, [resolvedSessionItems, itemFilter, itemSearchQuery, selectedSku]);
 
   const handleExportOpnameCSV = () => {
     if (!activeSession) return;
@@ -594,8 +815,23 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
             )}
           </div>
         ) : (
-          <div className="text-xs text-zinc-500 py-3 text-center">
-            Belum ada sesi opname aktif. Silakan klik &quot;Sesi Baru&quot;.
+          <div className="p-4 bg-[#F4F5F7] border border-zinc-200/80 rounded-2xl text-center space-y-2.5">
+            <div className="text-xs text-zinc-600 font-medium">
+              Belum ada sesi opname aktif di {activeWarehouse}.
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const sess = buildFreshOpnameSession();
+                onSaveOpnameSessions([sess, ...opnameSessions]);
+                setActiveSessionId(sess.id);
+                setShowScanner(true);
+                soundService.playSuccessChime();
+              }}
+              className="px-4 py-2 bg-[#18181B] hover:bg-zinc-800 text-[#C6F232] text-xs font-extrabold rounded-xl cursor-pointer inline-flex items-center gap-1.5"
+            >
+              <Scan className="w-3.5 h-3.5" /> Mulai Sesi & Buka Scanner
+            </button>
           </div>
         )}
       </section>
@@ -661,7 +897,24 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
               onScan={handleBarcodeDecoded}
               onClose={() => setShowScanner(false)}
               onOpenTestBarcodes={onOpenTestBarcodes}
+              scanFeedback={lastScannedBanner}
             />
+          )}
+
+          {lastScannedBanner && (
+            <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-semibold flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <CheckCircle2 className="w-4 h-4 shrink-0 text-emerald-600" />
+                <span className="truncate">{lastScannedBanner}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastScannedBanner(null)}
+                className="text-[11px] font-bold text-emerald-700 hover:text-emerald-900 cursor-pointer shrink-0"
+              >
+                Tutup
+              </button>
+            </div>
           )}
 
           {scanNotice && (
@@ -726,6 +979,64 @@ export const StockOpnameTab: React.FC<StockOpnameTabProps> = ({
                   )}
                 </div>
               </div>
+
+              {!isSessionCompleted && activeItemCount.sku.startsWith('SCAN-') && (
+                <div className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-[11px] font-bold text-amber-900">
+                      Barcode ini belum tertaut ke produk master di katalog.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLinkingScanSku(
+                          linkingScanSku === activeItemCount.sku ? null : activeItemCount.sku
+                        )
+                      }
+                      className="px-2.5 py-1 bg-[#18181B] text-[#C6F232] text-[11px] font-bold rounded-lg flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" /> Tautkan ke Produk Master
+                    </button>
+                  </div>
+
+                  {linkingScanSku === activeItemCount.sku && (
+                    <div className="space-y-1.5 pt-1">
+                      <input
+                        type="text"
+                        value={linkSearchQuery}
+                        onChange={(e) => setLinkSearchQuery(e.target.value)}
+                        placeholder="Ketik nama barang / SKU untuk menautkan barcode..."
+                        className="w-full bg-white border border-amber-300 rounded-lg px-2.5 py-1.5 text-xs text-zinc-900 focus:outline-none focus:border-zinc-900"
+                      />
+                      <div className="max-h-36 overflow-y-auto bg-white border border-zinc-200 rounded-lg divide-y divide-zinc-100">
+                        {inventory
+                          .filter((m) => {
+                            const q = linkSearchQuery.trim().toLowerCase();
+                            if (!q) return true;
+                            return (
+                              m.name.toLowerCase().includes(q) ||
+                              m.sku.toLowerCase().includes(q)
+                            );
+                          })
+                          .slice(0, 15)
+                          .map((m) => (
+                            <button
+                              key={m.sku}
+                              type="button"
+                              onClick={() => handleLinkScannedItemToProduct(activeItemCount.sku, m)}
+                              className="w-full text-left px-2.5 py-1.5 hover:bg-zinc-100 text-xs flex items-center justify-between gap-2 cursor-pointer"
+                            >
+                              <span className="font-semibold text-zinc-900 truncate">{m.name}</span>
+                              <span className="font-mono text-[10px] text-zinc-500 shrink-0">
+                                {m.sku} · Stok: {m.stock[activeSession.warehouse] || 0}
+                              </span>
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* Side by side comparison: Sistem vs Fisik */}
               <div className="grid grid-cols-2 gap-3 pt-1">
