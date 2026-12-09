@@ -1,7 +1,6 @@
 import React, { useState } from 'react';
 import { WarehouseLocation } from '../../types/warehouse';
 import {
-  Shield,
   Mail,
   Lock,
   User,
@@ -83,13 +82,18 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
     <div className="flex-1 w-full min-h-full bg-zinc-950 text-white flex flex-col justify-center px-5 py-8 overflow-y-auto">
       <div className="w-full max-w-sm mx-auto space-y-6">
         {/* Brand Header */}
-        <div className="text-center space-y-2.5">
-          <div className="w-14 h-14 mx-auto rounded-2xl bg-[#C6F232]/15 border border-[#C6F232]/40 flex items-center justify-center shadow-lg">
-            <Shield className="w-7 h-7 text-[#C6F232]" />
+        <div className="text-center space-y-3">
+          <div className="inline-flex items-center justify-center bg-white rounded-2xl px-4 py-2.5 shadow-lg border border-zinc-200/80 mx-auto">
+            <img
+              src="/assets/fasco-logo.png"
+              alt="PT Fasco Sanwira"
+              referrerPolicy="no-referrer"
+              className="h-9 sm:h-10 w-auto object-contain"
+            />
           </div>
           <div>
             <h1 className="text-lg font-extrabold tracking-tight text-white">
-              Fascosanwira WMS
+              PT Fasco Sanwira — WMS
             </h1>
             <p className="text-xs text-zinc-400 mt-0.5">
               Masuk dengan akun operator masing-masing

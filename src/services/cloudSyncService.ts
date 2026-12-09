@@ -1892,8 +1892,7 @@ export function subscribeToWarehouseCloud(
               name: String(data.name || 'Operator'),
               role: (data.role as WarehouseUser['role']) || 'operator',
               pin: '',
-              avatar:
-                'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80',
+              avatar: '/assets/fasco-icon.png',
               phone: '-',
               assignedWarehouse: sanitizeWarehouse(data.assignedWarehouse),
               warehouseLabel: String(data.warehouseLabel || ''),

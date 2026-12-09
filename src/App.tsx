@@ -283,7 +283,7 @@ export default function App() {
           pin: '',
           avatar:
             user.photoURL ||
-            'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80',
+            '/assets/fasco-icon.png',
           phone: '-',
           assignedWarehouse: snapshot.activeWarehouse || 'Gudang Pusat',
         };
@@ -678,7 +678,7 @@ export default function App() {
           pin: '',
           avatar:
             cred.user.photoURL ||
-            'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80',
+            '/assets/fasco-icon.png',
           phone: '-',
           assignedWarehouse: effectiveWarehouse,
         };

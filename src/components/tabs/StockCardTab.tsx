@@ -1259,16 +1259,19 @@ export const StockCardTab: React.FC<StockCardTabProps> = ({
 
         {/* 5. Bagian Bawah Kartu: Cap Stempel Logo & Ringkasan Validasi */}
         <div className="flex items-center justify-between pt-3 text-[10px] sm:text-xs text-[#1a4a68] font-sans">
-          {/* Logo / Cap Stempel bulat di pojok kiri bawah (Persis di gambar) */}
+          {/* Logo / Cap Stempel Fasco Sanwira di pojok kiri bawah */}
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full border-2 border-[#1b4b6b] p-0.5 flex items-center justify-center bg-white/70 shadow-sm">
-              <div className="w-full h-full rounded-full border border-dashed border-[#1b4b6b] flex items-center justify-center text-[7px] font-black uppercase text-center leading-none">
-                SG
-              </div>
+            <div className="w-9 h-9 rounded-full border-2 border-[#1b4b6b] p-0.5 flex items-center justify-center bg-white shadow-sm overflow-hidden shrink-0">
+              <img
+                src="/assets/fasco-icon.png"
+                alt="Fasco Sanwira"
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain rounded-full"
+              />
             </div>
             <div>
               <span className="font-bold block leading-tight text-[#0f324c]">
-                ScanGudang Mobile WMS
+                PT Fasco Sanwira — WMS
               </span>
               <span className="text-[9px] text-[#2c5f7f]">
                 Dokumen Resmi Kartu Persediaan Barang ({activeWarehouse})

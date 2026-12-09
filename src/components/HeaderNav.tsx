@@ -70,8 +70,9 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
 
   const displayName = activeUser?.name || cloudUserEmail || 'Operator';
   const displayAvatar =
-    activeUser?.avatar ||
-    'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?w=120&auto=format&fit=crop&q=80';
+    activeUser?.avatar && !activeUser.avatar.includes('unsplash.com')
+      ? activeUser.avatar
+      : '/assets/fasco-icon.png';
 
   const warehouseLocations: { id: WarehouseLocation; label: string; city: string }[] = [
     { id: 'Gudang Pusat', label: 'Gudang Jakarta (Pusat)', city: 'Jakarta (Gudang Pusat)' },
@@ -98,7 +99,8 @@ export const HeaderNav: React.FC<HeaderNavProps> = ({
             <img
               src={displayAvatar}
               alt={displayName}
-              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full object-cover ring-2 ring-white shadow-sm group-hover:scale-105 transition-transform"
+              referrerPolicy="no-referrer"
+              className="w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white p-0.5 object-contain ring-2 ring-white shadow-sm group-hover:scale-105 transition-transform"
             />
             <span className="absolute bottom-0 right-0 w-3 h-3 bg-[#c8f53c] border-2 border-white rounded-full shadow-xs" />
           </button>

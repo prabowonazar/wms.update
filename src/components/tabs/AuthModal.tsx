@@ -102,9 +102,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {currentOperator && (
             <div className="p-3.5 bg-zinc-950 border border-zinc-800 rounded-xl flex items-center gap-3">
               <img
-                src={currentOperator.avatar}
+                src={
+                  currentOperator.avatar && !currentOperator.avatar.includes('unsplash.com')
+                    ? currentOperator.avatar
+                    : '/assets/fasco-icon.png'
+                }
                 alt={currentOperator.name}
-                className="w-11 h-11 rounded-full border border-[#C6F232]/60 object-cover shrink-0"
+                referrerPolicy="no-referrer"
+                className="w-11 h-11 rounded-full bg-white p-0.5 border border-[#C6F232]/60 object-contain shrink-0"
               />
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-1.5">
