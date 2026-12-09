@@ -18,6 +18,14 @@
     user-select: none;
   }
 
+  input,
+  textarea,
+  select,
+  [contenteditable="true"] {
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
   code, kbd, samp, pre {
     font-family: 'JetBrains Mono', monospace;
   }

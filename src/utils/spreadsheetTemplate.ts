@@ -557,7 +557,12 @@ export function convertRowsToInventoryItems(rows: string[][]): InventoryItem[] {
   const headerRow = rows[0].map((h) => String(h || '').toLowerCase().trim());
 
   const idxBarcode = headerRow.findIndex((h) => h.includes('barcode') || h.includes('kode_barcode'));
-  const idxSku = headerRow.findIndex((h) => h.includes('sku') || h.includes('kode_barang') || h.includes('kode'));
+  const idxSku = headerRow.findIndex(
+    (h) =>
+      h.includes('sku') ||
+      h.includes('kode_barang') ||
+      (h.includes('kode') && !h.includes('barcode'))
+  );
   const idxName = headerRow.findIndex((h) => h.includes('nama') || h.includes('item') || h.includes('deskripsi'));
   const idxCategory = headerRow.findIndex((h) => h.includes('kategori') || h.includes('category'));
   const idxUnit = headerRow.findIndex((h) => h.includes('satuan') || h.includes('unit'));
@@ -625,6 +630,50 @@ export function convertRowsToInventoryItems(rows: string[][]): InventoryItem[] {
 export function parsePastedSpreadsheetText(text: string): InventoryItem[] {
   const rows = parseCSVToRows(text);
   return convertRowsToInventoryItems(rows);
+}
+
+/**
+ * Parses uploaded Excel (.xlsx, .xls) or CSV (.csv) ArrayBuffer into InventoryItems
+ */
+export function parseSpreadsheetFileToInventoryItems(
+  fileName: string,
+  buffer: ArrayBuffer
+): InventoryItem[] {
+  const lowerName = fileName.toLowerCase();
+  const isCsvOrText = lowerName.endsWith('.csv') || lowerName.endsWith('.txt');
+
+  if (isCsvOrText) {
+    const rawText = new TextDecoder('utf-8').decode(buffer).replace(/^\uFEFF/, '');
+    const firstLine = rawText.split(/\r?\n/)[0] || '';
+    const normalizedText =
+      firstLine.includes(';') && !firstLine.includes(',') && !firstLine.includes('\t')
+        ? rawText.replace(/;/g, ',')
+        : rawText;
+    const rows = parseCSVToRows(normalizedText);
+    return convertRowsToInventoryItems(rows);
+  }
+
+  const data = new Uint8Array(buffer);
+  const workbook = XLSX.read(data, { type: 'array' });
+  if (!workbook.SheetNames || workbook.SheetNames.length === 0) return [];
+
+  const preferredSheet =
+    workbook.SheetNames.find((name) => name.trim().toLowerCase() === 'master_barang') ||
+    workbook.SheetNames.find((name) => {
+      const ws = workbook.Sheets[name];
+      const preview = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+      const firstRow = (preview[0] || []).map((c) => String(c || '').toLowerCase());
+      return firstRow.some((h) => h.includes('sku') || h.includes('nama') || h.includes('barcode'));
+    }) ||
+    workbook.SheetNames[0];
+
+  const worksheet = workbook.Sheets[preferredSheet];
+  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, defval: '' });
+  const nonEmptyRows = rawRows
+    .map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []))
+    .filter((row) => row.some((cell) => cell.trim() !== ''));
+
+  return convertRowsToInventoryItems(nonEmptyRows);
 }
 
 /**
