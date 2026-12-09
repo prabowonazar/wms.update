@@ -54,13 +54,10 @@ jobs:
         run: node .github/scripts/patch-android-permissions.cjs
 
       - name: Install Persistent Debug Keystore
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          mkdir -p "$HOME/.android"
-          cp .github/scripts/debug.keystore "$HOME/.android/debug.keystore"
-          if [ -n "$ANDROID_USER_HOME" ] && [ "$ANDROID_USER_HOME" != "$HOME/.android" ]; then
-            mkdir -p "$ANDROID_USER_HOME"
-            cp .github/scripts/debug.keystore "$ANDROID_USER_HOME/debug.keystore"
-          fi
+          node .github/scripts/ensure-debug-keystore.cjs
           keytool -list -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey
 
       - name: Build APK with Gradle
