@@ -830,6 +830,12 @@ function areInboundItemsEqual(
   return true;
 }
 
+function isFirestoreTimestampLike(val: unknown): boolean {
+  if (!val || typeof val !== 'object') return false;
+  const v = val as { toMillis?: unknown; seconds?: unknown };
+  return typeof v.toMillis === 'function' || typeof v.seconds === 'number';
+}
+
 function isLegacyOrUnchangedInbound(
   data: Record<string, unknown>,
   order: InboundOrder,
@@ -861,19 +867,40 @@ function isLegacyOrUnchangedInbound(
     'updatedAt',
   ]);
   const hasUnknownKey = Object.keys(data).some((k) => !allowedKeys.has(k));
+  const firstItem =
+    Array.isArray(data.items) && data.items.length > 0
+      ? (data.items[0] as Record<string, unknown> | null)
+      : null;
+  const badFirstItem =
+    Array.isArray(data.items) &&
+    data.items.length > 0 &&
+    (!firstItem ||
+      typeof firstItem !== 'object' ||
+      typeof firstItem.sku !== 'string' ||
+      firstItem.sku.length > 80 ||
+      typeof firstItem.orderedQty !== 'number' ||
+      typeof firstItem.receivedQty !== 'number');
   const missingCore =
-    !data.createdAt ||
+    !isFirestoreTimestampLike(data.createdAt) ||
     typeof data.ownerId !== 'string' ||
     typeof data.id !== 'string' ||
     typeof data.poNumber !== 'string' ||
+    data.poNumber.length > 80 ||
     typeof data.supplier !== 'string' ||
+    data.supplier.length > 160 ||
     typeof data.orderDate !== 'string' ||
+    data.orderDate.length > 40 ||
     !VALID_WAREHOUSES.includes(data.warehouse as WarehouseLocation) ||
     !['draft', 'receiving', 'completed'].includes(String(data.status || '')) ||
     typeof data.suratJalanNumber !== 'string' ||
+    data.suratJalanNumber.length > 80 ||
     typeof data.receiverOperator !== 'string' ||
+    data.receiverOperator.length > 100 ||
     typeof data.notes !== 'string' ||
-    !Array.isArray(data.items);
+    data.notes.length > 500 ||
+    !Array.isArray(data.items) ||
+    data.items.length > 100 ||
+    badFirstItem;
   if (hasUnknownKey || missingCore) return true;
   if (String(data.status || '') === 'completed') return true;
 
@@ -979,7 +1006,10 @@ export async function syncInboundOrderToCloud(
           if (order.receivedAt) createPayload.receivedAt = clampStr(order.receivedAt, 40);
           await setDoc(ref, createPayload);
           known.add(safeId);
-          cachedInboundData.set(queueKey, createPayload);
+          cachedInboundData.set(queueKey, {
+            ...createPayload,
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          });
         }
       } catch (error) {
         const errCode = (error as { code?: string })?.code;
@@ -1104,24 +1134,47 @@ function isLegacyOrUnchangedOutbound(
     'updatedAt',
   ]);
   const hasUnknownKey = Object.keys(data).some((k) => !allowedKeys.has(k));
+  const firstItem =
+    Array.isArray(data.items) && data.items.length > 0
+      ? (data.items[0] as Record<string, unknown> | null)
+      : null;
+  const badFirstItem =
+    Array.isArray(data.items) &&
+    data.items.length > 0 &&
+    (!firstItem ||
+      typeof firstItem !== 'object' ||
+      typeof firstItem.sku !== 'string' ||
+      firstItem.sku.length > 80 ||
+      typeof firstItem.requestedQty !== 'number' ||
+      typeof firstItem.pickedQty !== 'number');
   const missingCore =
-    !data.createdAt ||
+    !isFirestoreTimestampLike(data.createdAt) ||
     typeof data.ownerId !== 'string' ||
     typeof data.id !== 'string' ||
     typeof data.doNumber !== 'string' ||
+    data.doNumber.length > 80 ||
     typeof data.destination !== 'string' ||
+    data.destination.length > 160 ||
     typeof data.customerName !== 'string' ||
+    data.customerName.length > 160 ||
     typeof data.orderDate !== 'string' ||
+    data.orderDate.length > 40 ||
     !VALID_WAREHOUSES.includes(data.warehouse as WarehouseLocation) ||
     !['draft', 'picking', 'dispatched'].includes(String(data.status || '')) ||
     !['Penjualan', 'Transfer Cabang', 'Retur Supplier', 'Pemakaian Internal'].includes(
       String(data.purpose || '')
     ) ||
     typeof data.driverName !== 'string' ||
+    data.driverName.length > 120 ||
     typeof data.vehicleNumber !== 'string' ||
+    data.vehicleNumber.length > 40 ||
     typeof data.pickerOperator !== 'string' ||
+    data.pickerOperator.length > 100 ||
     typeof data.notes !== 'string' ||
-    !Array.isArray(data.items);
+    data.notes.length > 500 ||
+    !Array.isArray(data.items) ||
+    data.items.length > 100 ||
+    badFirstItem;
   if (hasUnknownKey || missingCore) return true;
   if (String(data.status || '') === 'dispatched') return true;
 
@@ -1167,6 +1220,14 @@ export async function syncOutboundOrderToCloud(
         order.purpose === 'Pemakaian Internal'
           ? order.purpose
           : 'Penjualan';
+      const boundedItems = order.items.slice(0, 100).map((it) => ({
+        sku: clampStr(it.sku, 80, 'SKU'),
+        barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
+        name: clampStr(it.name, 200, 'Barang'),
+        requestedQty: safeFiniteNum(it.requestedQty, 0),
+        pickedQty: safeFiniteNum(it.pickedQty, 0),
+        unit: clampStr(it.unit, 32, 'Pcs'),
+      }));
       try {
         const ref = doc(db, 'users', uid, 'outbound_orders', safeId);
         let prevDoc = existingData ?? cachedOutboundData.get(queueKey);
@@ -1179,14 +1240,6 @@ export async function syncOutboundOrderToCloud(
             cachedOutboundData.set(queueKey, prevDoc);
           }
         }
-        const boundedItems = order.items.slice(0, 100).map((it) => ({
-          sku: clampStr(it.sku, 80, 'SKU'),
-          barcode: clampStr(it.barcode || it.sku, 100, 'SKU'),
-          name: clampStr(it.name, 200, 'Barang'),
-          requestedQty: safeFiniteNum(it.requestedQty, 0),
-          pickedQty: safeFiniteNum(it.pickedQty, 0),
-          unit: clampStr(it.unit, 32, 'Pcs'),
-        }));
 
         if (existsInCloud) {
           known.add(safeId);
@@ -1227,7 +1280,10 @@ export async function syncOutboundOrderToCloud(
           if (order.dispatchedAt) createPayload.dispatchedAt = clampStr(order.dispatchedAt, 40);
           await setDoc(ref, createPayload);
           known.add(safeId);
-          cachedOutboundData.set(queueKey, createPayload);
+          cachedOutboundData.set(queueKey, {
+            ...createPayload,
+            createdAt: { seconds: Math.floor(Date.now() / 1000) },
+          });
         }
       } catch (error) {
         const errCode = (error as { code?: string })?.code;
@@ -1241,7 +1297,7 @@ export async function syncOutboundOrderToCloud(
               if (
                 String(latestData.status || '') === 'dispatched' ||
                 order.items.length === 0 ||
-                isLegacyOrUnchangedOutbound(latestData, order, safeStatus, [])
+                isLegacyOrUnchangedOutbound(latestData, order, safeStatus, boundedItems)
               ) {
                 return;
               }

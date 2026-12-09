@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   WarehouseLocation,
   WarehouseUser,
@@ -15,7 +15,10 @@ import {
   UploadCloud,
   MapPin,
   LogOut,
+  Copy,
+  Check,
 } from 'lucide-react';
+import latestFirestoreRules from '../../../firestore.rules?raw';
 
 interface AuthModalProps {
   isOpen: boolean;
@@ -63,10 +66,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onCloudSignOut,
   onSyncAllToCloud,
 }) => {
+  const [copiedRules, setCopiedRules] = useState(false);
+
   if (!isOpen) return null;
 
   const currentOperator = lockedCloudOperator || activeUser;
   const allowedCount = currentOperator ? getAllowedWarehousesForUser(currentOperator).length : 1;
+  const isRulesError =
+    Boolean(cloudError) &&
+    (cloudError!.includes('firestore.rules') ||
+      cloudError!.includes('Izin Firestore') ||
+      cloudError!.includes('Akses Firestore'));
+
+  const handleCopyRules = async () => {
+    try {
+      await navigator.clipboard.writeText(latestFirestoreRules);
+      setCopiedRules(true);
+      setTimeout(() => setCopiedRules(false), 3000);
+    } catch {
+      const ta = document.createElement('textarea');
+      ta.value = latestFirestoreRules;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      setCopiedRules(true);
+      setTimeout(() => setCopiedRules(false), 3000);
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-in fade-in">
@@ -187,9 +214,35 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             )}
 
             {cloudError && (
-              <div className="p-2 rounded-lg bg-red-950/60 border border-red-500/40 text-[10px] text-red-300 flex items-start gap-1.5">
-                <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-400" />
-                <span>{cloudError}</span>
+              <div className="p-2.5 rounded-lg bg-red-950/60 border border-red-500/40 text-[10px] text-red-200 space-y-2">
+                <div className="flex items-start gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-400" />
+                  <span className="break-words">{cloudError}</span>
+                </div>
+                {isRulesError && (
+                  <div className="pt-1.5 border-t border-red-500/30 space-y-1.5">
+                    <p className="text-[10px] text-red-200/90 leading-relaxed">
+                      Salin rules di bawah, buka Firebase Console project <b>wmsfascoo</b> → Firestore Database → Rules → Tempel lalu klik <b>Publish</b>.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleCopyRules}
+                      className="w-full py-1.5 px-2.5 rounded bg-red-900/60 hover:bg-red-800/70 border border-red-400/40 text-white font-bold text-[10px] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      {copiedRules ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Rules Terbaru Tersalin ke Clipboard!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          <span>Salin Isi firestore.rules Terbaru</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
