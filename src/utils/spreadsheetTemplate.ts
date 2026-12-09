@@ -1,5 +1,13 @@
 import * as XLSX from 'xlsx';
-import { InventoryItem, ScanLog, StockCardEntry, SyncQueueItem, SpreadsheetSyncConfig } from '../types/warehouse';
+import {
+  InventoryItem,
+  ScanLog,
+  StockCardEntry,
+  OpnameSession,
+  OpnameItemCount,
+  SyncQueueItem,
+  SpreadsheetSyncConfig,
+} from '../types/warehouse';
 
 export interface SheetColumnDef {
   header: string;
@@ -183,40 +191,180 @@ function setupDatabase() {
 }
 
 // 2. TERIMA DATA DARI APLIKASI MOBILE (HTTP POST)
+function parseOpnameNoteNumber(notes, label, fallbackVal) {
+  var m = String(notes || '').match(new RegExp(label + ':\\s*([+-]?\\d+(?:\\.\\d+)?)', 'i'));
+  return m ? Number(m[1]) : fallbackVal;
+}
+
 function doPost(e) {
   try {
     var rawData = e.postData.contents;
     var data = JSON.parse(rawData);
     var ss = SpreadsheetApp.getActiveSpreadsheet();
 
-    // Pastikan sheet Log_Transaksi ada
+    // Pastikan semua sheet transaksi tersedia beserta header
     var shLog = ss.getSheetByName('Log_Transaksi') || ss.insertSheet('Log_Transaksi');
+    if (shLog.getLastRow() === 0) {
+      shLog.appendRow([
+        'Timestamp', 'ID_Transaksi', 'Barcode', 'SKU', 'Nama_Barang',
+        'Tipe_Scan', 'Gudang', 'Lokasi_Rak', 'Qty', 'Operator', 'No_Referensi', 'Catatan'
+      ]);
+      shLog.getRange(1, 1, 1, 12).setBackground('#d97706').setFontColor('#ffffff').setFontWeight('bold');
+      shLog.setFrozenRows(1);
+    }
+
     var shKartu = ss.getSheetByName('Kartu_Stok') || ss.insertSheet('Kartu_Stok');
+    if (shKartu.getLastRow() === 0) {
+      shKartu.appendRow([
+        'Tanggal', 'ID_Kartu', 'SKU', 'Nama_Barang', 'Gudang',
+        'Tipe_Transaksi', 'No_Referensi', 'Qty_Masuk', 'Qty_Keluar', 'Saldo_Akhir', 'Operator', 'Keterangan'
+      ]);
+      shKartu.getRange(1, 1, 1, 12).setBackground('#2563eb').setFontColor('#ffffff').setFontWeight('bold');
+      shKartu.setFrozenRows(1);
+    }
+
+    var shOpname = ss.getSheetByName('Opname_Rekonsel') || ss.insertSheet('Opname_Rekonsel');
+    if (shOpname.getLastRow() === 0) {
+      shOpname.appendRow([
+        'ID_Sesi', 'Tanggal_Opname', 'Gudang', 'SKU', 'Nama_Barang',
+        'Stok_Sistem', 'Stok_Fisik', 'Selisih_Qty', 'Status_Rekonsel', 'Auditor', 'Catatan'
+      ]);
+      shOpname.getRange(1, 1, 1, 11).setBackground('#7c3aed').setFontColor('#ffffff').setFontWeight('bold');
+      shOpname.setFrozenRows(1);
+    }
 
     // Jika data berupa batch array antrean (SyncQueue)
     var items = Array.isArray(data) ? data : [data];
     var processedCount = 0;
+    var opnameRowsToAdd = [];
+    var kartuRowsToAdd = [];
+    var logRowsToAdd = [];
 
     for (var i = 0; i < items.length; i++) {
-      var item = items[i];
+      var item = items[i] || {};
+      var txType = String(item.type || item.transactionType || 'GR').toUpperCase();
+      var ts = item.timestamp || new Date().toISOString();
+      var wh = item.warehouse || 'Gudang Pusat';
+      var opName = item.operator || item.operatorName || 'Operator Mobile';
+      var refNo = item.referenceNo || item.sessionId || '-';
+      var notesStr = item.notes || '';
+      var skuStr = String(item.sku || '').trim();
 
-      // Catat ke Log_Transaksi
-      shLog.appendRow([
-        item.timestamp || new Date().toISOString(),
-        item.id || ('scan-' + new Date().getTime()),
+      var isOpname = (
+        txType === 'OPNAME_RESULT' ||
+        txType === 'OPNAME_RECONSEL' ||
+        txType === 'OPNAME_ADJUSTMENT' ||
+        txType === 'OPNAME'
+      );
+
+      if (isOpname) {
+        // Tolak baris ringkasan ALL_BATCH: output spreadsheet wajib rincian per item (SKU)
+        if (!skuStr || skuStr.toUpperCase() === 'ALL_BATCH') {
+          continue;
+        }
+
+        var physQty = item.physicalQty !== undefined && item.physicalQty !== null
+          ? Number(item.physicalQty)
+          : parseOpnameNoteNumber(notesStr, 'Fisik', Number(item.quantity || 0));
+        var sysQty = item.systemQty !== undefined && item.systemQty !== null
+          ? Number(item.systemQty)
+          : parseOpnameNoteNumber(notesStr, 'Sistem', physQty);
+        var varQty = item.variance !== undefined && item.variance !== null
+          ? Number(item.variance)
+          : (physQty - sysQty);
+        var reconStatus = item.reconStatus || (varQty === 0 ? 'MATCH' : (varQty > 0 ? 'LEBIH' : 'KURANG'));
+
+        // Catat per item ke Opname_Rekonsel
+        opnameRowsToAdd.push([
+          refNo,
+          ts,
+          wh,
+          skuStr,
+          item.name || '',
+          sysQty,
+          physQty,
+          varQty,
+          reconStatus,
+          opName,
+          notesStr || 'Opname Rekonsel dari Mobile'
+        ]);
+
+        // Catat juga ke Kartu_Stok bila ada selisih penyesuaian
+        if (varQty !== 0) {
+          kartuRowsToAdd.push([
+            ts,
+            item.id || ('sc-opn-' + new Date().getTime() + '-' + i),
+            skuStr,
+            item.name || '',
+            wh,
+            'OPNAME_RECONSEL',
+            refNo,
+            varQty > 0 ? varQty : 0,
+            varQty < 0 ? Math.abs(varQty) : 0,
+            item.balanceAfter !== undefined ? Number(item.balanceAfter) : physQty,
+            opName,
+            notesStr || ('Selisih Opname ' + (varQty > 0 ? '+' + varQty : varQty))
+          ]);
+        }
+      } else if (
+        txType === 'GR' ||
+        txType === 'DO' ||
+        txType === 'BARANG_MASUK' ||
+        txType === 'BARANG_KELUAR' ||
+        txType === 'INBOUND' ||
+        txType === 'OUTBOUND' ||
+        txType === 'MUTASI_MASUK' ||
+        txType === 'MUTASI_KELUAR'
+      ) {
+        var qtyNum = Number(item.quantity || item.qty || 0);
+        var isIn = (txType === 'GR' || txType === 'BARANG_MASUK' || txType === 'INBOUND' || txType === 'MUTASI_MASUK');
+        kartuRowsToAdd.push([
+          ts,
+          item.id || ('sc-' + new Date().getTime() + '-' + i),
+          skuStr,
+          item.name || '',
+          wh,
+          txType,
+          refNo,
+          isIn ? qtyNum : 0,
+          isIn ? 0 : qtyNum,
+          item.balanceAfter !== undefined ? Number(item.balanceAfter) : '',
+          opName,
+          notesStr || 'Sync dari Mobile'
+        ]);
+      }
+
+      var logQtyVal = item.quantity !== undefined && item.quantity !== null
+        ? Number(item.quantity)
+        : (item.qty !== undefined && item.qty !== null ? Number(item.qty) : 0);
+
+      // Catat semua transaksi ke Log_Transaksi
+      logRowsToAdd.push([
+        ts,
+        item.id || ('scan-' + new Date().getTime() + '-' + i),
         "'" + (item.barcode || item.referenceNo || ''),
-        item.sku || '',
+        skuStr,
         item.name || '',
-        item.type || 'GR',
-        item.warehouse || 'Gudang Pusat',
+        txType,
+        wh,
         item.binLocation || item.bin || '-',
-        Number(item.quantity || item.qty || 1),
-        item.operator || item.operatorName || 'Operator Mobile',
-        item.referenceNo || '-',
-        item.notes || 'Sync dari Mobile'
+        logQtyVal,
+        opName,
+        refNo,
+        notesStr || 'Sync dari Mobile'
       ]);
 
       processedCount++;
+    }
+
+    if (opnameRowsToAdd.length > 0) {
+      shOpname.getRange(shOpname.getLastRow() + 1, 1, opnameRowsToAdd.length, 11).setValues(opnameRowsToAdd);
+    }
+    if (kartuRowsToAdd.length > 0) {
+      shKartu.getRange(shKartu.getLastRow() + 1, 1, kartuRowsToAdd.length, 12).setValues(kartuRowsToAdd);
+    }
+    if (logRowsToAdd.length > 0) {
+      shLog.getRange(shLog.getLastRow() + 1, 1, logRowsToAdd.length, 12).setValues(logRowsToAdd);
     }
 
     return ContentService.createTextOutput(JSON.stringify({
@@ -279,7 +427,8 @@ function doGet(e) {
 export function downloadDatabaseWorkbook(
   inventory: InventoryItem[] = [],
   scanLogs: ScanLog[] = [],
-  stockCards: StockCardEntry[] = []
+  stockCards: StockCardEntry[] = [],
+  opnameSessions: OpnameSession[] = []
 ) {
   const wb = XLSX.utils.book_new();
 
@@ -436,11 +585,39 @@ export function downloadDatabaseWorkbook(
     'Catatan',
   ];
 
-  const opnameRows = [
-    ['OPN-2026-10-01', '2026-10-13 10:00', 'Gudang Pusat', 'EL-001', 'Industrial Barcode Scanner 2D USB', 45, 45, 0, 'MATCH', 'Hendra Wijaya', 'Sesuai fisik rak A-01-01'],
-    ['OPN-2026-10-01', '2026-10-13 10:15', 'Gudang Pusat', 'EL-002', 'Thermal Barcode Label Printer 4-inch', 20, 20, 0, 'MATCH', 'Hendra Wijaya', 'Sesuai fisik rak A-01-02'],
-    ['OPN-2026-10-01', '2026-10-13 10:30', 'Gudang Pusat', 'PK-001', 'Stretch Film Wrapping Roll 50cm x 300m', 120, 118, -2, 'KURANG', 'Hendra Wijaya', 'Selisih 2 roll rusak di packing area'],
-  ];
+  const realOpnameRows: Array<Array<string | number>> = [];
+  for (const sess of opnameSessions) {
+    const counted = sess.items.filter(
+      (it) => Boolean(it.lastScannedAt) || it.physicalCount > 0
+    );
+    const listToExport = counted;
+    for (const it of listToExport) {
+      const variance = it.physicalCount - it.systemStock;
+      const statusLabel = variance === 0 ? 'MATCH' : variance > 0 ? 'LEBIH' : 'KURANG';
+      realOpnameRows.push([
+        sess.code,
+        it.lastScannedAt || sess.completedAt || sess.createdAt,
+        sess.warehouse,
+        it.sku,
+        it.name,
+        it.systemStock,
+        it.physicalCount,
+        variance,
+        statusLabel,
+        sess.approvedBy || sess.operatorName || 'Operator',
+        it.notes || sess.title || '-',
+      ]);
+    }
+  }
+
+  const opnameRows =
+    realOpnameRows.length > 0
+      ? realOpnameRows
+      : [
+          ['OPN-2026-10-01', '2026-10-13 10:00', 'Gudang Pusat', 'EL-001', 'Industrial Barcode Scanner 2D USB', 45, 45, 0, 'MATCH', 'Hendra Wijaya', 'Sesuai fisik rak A-01-01'],
+          ['OPN-2026-10-01', '2026-10-13 10:15', 'Gudang Pusat', 'EL-002', 'Thermal Barcode Label Printer 4-inch', 20, 20, 0, 'MATCH', 'Hendra Wijaya', 'Sesuai fisik rak A-01-02'],
+          ['OPN-2026-10-01', '2026-10-13 10:30', 'Gudang Pusat', 'PK-001', 'Stretch Film Wrapping Roll 50cm x 300m', 120, 118, -2, 'KURANG', 'Hendra Wijaya', 'Selisih 2 roll rusak di packing area'],
+        ];
 
   const wsOpname = XLSX.utils.aoa_to_sheet([opnameHeaders, ...opnameRows]);
   wsOpname['!cols'] = [
@@ -452,6 +629,209 @@ export function downloadDatabaseWorkbook(
   // Write file
   const fileName = `Database_ScanGudang_WMS_Master_${new Date().toISOString().slice(0, 10)}.xlsx`;
   XLSX.writeFile(wb, fileName);
+}
+
+export interface OpnameWebhookPayload {
+  id: string;
+  type: 'OPNAME_RESULT';
+  barcode?: string;
+  binLocation?: string;
+  referenceNo: string;
+  sessionId: string;
+  sku: string;
+  name: string;
+  quantity: number;
+  systemQty: number;
+  physicalQty: number;
+  variance: number;
+  reconStatus: 'MATCH' | 'LEBIH' | 'KURANG';
+  balanceAfter: number;
+  warehouse: string;
+  operator: string;
+  timestamp: string;
+  notes: string;
+}
+
+export function buildOpnameSyncPayloads(
+  session: OpnameSession,
+  items: OpnameItemCount[],
+  timestamp: string,
+  operatorName: string,
+  markSynced: boolean
+): { queueItems: SyncQueueItem[]; webhookPayloads: OpnameWebhookPayload[] } {
+  const targetItems = items.filter(
+    (it) => Boolean(it.lastScannedAt) || it.physicalCount > 0
+  );
+  const tsMs = Date.now();
+
+  if (targetItems.length === 0) {
+    return { queueItems: [], webhookPayloads: [] };
+  }
+
+  const queueItems: SyncQueueItem[] = [];
+  const webhookPayloads: OpnameWebhookPayload[] = [];
+
+  targetItems.forEach((item, idx) => {
+    const variance = item.physicalCount - item.systemStock;
+    const reconStatus: 'MATCH' | 'LEBIH' | 'KURANG' =
+      variance === 0 ? 'MATCH' : variance > 0 ? 'LEBIH' : 'KURANG';
+    const safeSkuPart = String(item.sku || 'SKU')
+      .replace(/[^a-zA-Z0-9_-]/g, '_')
+      .slice(0, 48);
+    const id = `q-opn-${tsMs}-${idx}-${safeSkuPart}`;
+    const noteText = `Sistem: ${item.systemStock} | Fisik: ${item.physicalCount} | Selisih: ${
+      variance > 0 ? `+${variance}` : variance
+    } | Status: ${reconStatus}${item.notes ? ` | ${item.notes}` : ''}`;
+
+    queueItems.push({
+      id,
+      type: 'OPNAME_RESULT',
+      barcode: item.barcode || item.sku,
+      binLocation: item.binLocation || 'A-01',
+      referenceNo: session.code,
+      sku: item.sku,
+      name: item.name,
+      quantity: item.physicalCount,
+      warehouse: session.warehouse,
+      operator: operatorName,
+      timestamp: item.lastScannedAt || timestamp,
+      notes: noteText.slice(0, 480),
+      status: markSynced ? 'synced' : 'pending',
+    });
+
+    webhookPayloads.push({
+      id,
+      type: 'OPNAME_RESULT',
+      barcode: item.barcode || item.sku,
+      binLocation: item.binLocation || 'A-01',
+      referenceNo: session.code,
+      sessionId: session.code,
+      sku: item.sku,
+      name: item.name,
+      quantity: item.physicalCount,
+      systemQty: item.systemStock,
+      physicalQty: item.physicalCount,
+      variance,
+      reconStatus,
+      balanceAfter: item.physicalCount,
+      warehouse: session.warehouse,
+      operator: operatorName,
+      timestamp: item.lastScannedAt || timestamp,
+      notes: noteText.slice(0, 480),
+    });
+  });
+
+  return { queueItems, webhookPayloads };
+}
+
+export function enrichQueueItemForWebhook(item: SyncQueueItem): Record<string, unknown> {
+  const txType = String(item.type || '').toUpperCase();
+  if (
+    txType === 'OPNAME_RESULT' ||
+    txType === 'OPNAME_RECONSEL' ||
+    txType === 'OPNAME_ADJUSTMENT' ||
+    txType === 'OPNAME'
+  ) {
+    const notes = item.notes || '';
+    const mSys = notes.match(/Sistem:\s*(-?\d+(?:\.\d+)?)/i);
+    const mPhys = notes.match(/Fisik:\s*(-?\d+(?:\.\d+)?)/i);
+    const mVar = notes.match(/Selisih:\s*([+-]?\d+(?:\.\d+)?)/i);
+    const mStat = notes.match(/Status:\s*(MATCH|LEBIH|KURANG)/i);
+    const physicalQty = mPhys ? Number(mPhys[1]) : Number(item.quantity || 0);
+    const systemQty = mSys ? Number(mSys[1]) : physicalQty;
+    const variance = mVar ? Number(mVar[1]) : physicalQty - systemQty;
+    const reconStatus =
+      (mStat?.[1]?.toUpperCase() as 'MATCH' | 'LEBIH' | 'KURANG' | undefined) ||
+      (variance === 0 ? 'MATCH' : variance > 0 ? 'LEBIH' : 'KURANG');
+    return {
+      ...item,
+      sessionId: item.referenceNo,
+      systemQty,
+      physicalQty,
+      variance,
+      reconStatus,
+      balanceAfter: physicalQty,
+    };
+  }
+  return { ...item };
+}
+
+export function expandPendingQueueForWebhook(
+  pendingItems: SyncQueueItem[],
+  opnameSessions: OpnameSession[] = []
+): Record<string, unknown>[] {
+  const expanded: Record<string, unknown>[] = [];
+  const emittedOpnameKeys = new Set<string>();
+
+  for (const item of pendingItems) {
+    const skuUpper = String(item.sku || '').trim().toUpperCase();
+    const txType = String(item.type || '').toUpperCase();
+    const isOpnameItem =
+      txType === 'OPNAME_RESULT' ||
+      txType === 'OPNAME_RECONSEL' ||
+      txType === 'OPNAME_ADJUSTMENT' ||
+      txType === 'OPNAME';
+
+    if (isOpnameItem && skuUpper === 'ALL_BATCH') {
+      const matchedSession = opnameSessions.find(
+        (s) => s.code === item.referenceNo || s.id === item.referenceNo
+      );
+      if (matchedSession) {
+        const { webhookPayloads } = buildOpnameSyncPayloads(
+          matchedSession,
+          matchedSession.items,
+          matchedSession.completedAt || matchedSession.createdAt || item.timestamp,
+          matchedSession.approvedBy || matchedSession.operatorName || item.operator,
+          true
+        );
+        for (const p of webhookPayloads) {
+          const dedupKey = `${p.sessionId}::${p.sku}`;
+          if (!emittedOpnameKeys.has(dedupKey)) {
+            emittedOpnameKeys.add(dedupKey);
+            expanded.push(p as unknown as Record<string, unknown>);
+          }
+        }
+      }
+      // Jangan pernah kirim baris ALL_BATCH mentah ke spreadsheet
+      continue;
+    }
+
+    if (isOpnameItem) {
+      const dedupKey = `${item.referenceNo}::${item.sku}`;
+      if (emittedOpnameKeys.has(dedupKey)) continue;
+      emittedOpnameKeys.add(dedupKey);
+    }
+
+    expanded.push(enrichQueueItemForWebhook(item));
+  }
+
+  return expanded;
+}
+
+export async function pushPayloadsToWebhook(
+  webhookUrl: string | undefined,
+  items: unknown[]
+): Promise<boolean> {
+  const cleanUrl = (webhookUrl || '').trim();
+  if (!cleanUrl || !cleanUrl.startsWith('http') || items.length === 0) {
+    return false;
+  }
+  try {
+    const CHUNK = 50;
+    for (let i = 0; i < items.length; i += CHUNK) {
+      const slice = items.slice(i, i + CHUNK);
+      await fetch(cleanUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(slice),
+      });
+    }
+    return true;
+  } catch (err) {
+    console.warn('Webhook POST failed:', err);
+    return false;
+  }
 }
 
 /**

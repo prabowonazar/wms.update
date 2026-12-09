@@ -5,6 +5,7 @@ import {
   InventoryItem,
   ScanLog,
   StockCardEntry,
+  OpnameSession,
 } from '../../types/warehouse';
 import {
   FileSpreadsheet,
@@ -50,6 +51,9 @@ import {
   pullInventoryFromGoogleSpreadsheet,
   parsePastedSpreadsheetText,
   parseSpreadsheetFileToInventoryItems,
+  enrichQueueItemForWebhook,
+  expandPendingQueueForWebhook,
+  pushPayloadsToWebhook,
 } from '../../utils/spreadsheetTemplate';
 
 interface SyncSpreadsheetTabProps {
@@ -60,6 +64,10 @@ interface SyncSpreadsheetTabProps {
   inventory?: InventoryItem[];
   scanLogs?: ScanLog[];
   stockCards?: StockCardEntry[];
+  opnameSessions?: OpnameSession[];
+  onPushOpnameSessionsToSheet?: (
+    sessions: OpnameSession[]
+  ) => Promise<{ sent: boolean; rowCount: number; message: string }>;
   cloudUserEmail?: string | null;
   onOpenCloudLogin?: () => void;
 }
@@ -72,6 +80,8 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
   inventory = [],
   scanLogs = [],
   stockCards = [],
+  opnameSessions = [],
+  onPushOpnameSessionsToSheet,
   cloudUserEmail,
   onOpenCloudLogin,
 }) => {
@@ -100,6 +110,10 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
   const [pullResult, setPullResult] = useState<{ type: 'success' | 'error'; message: string; method?: string } | null>(null);
   const [showPasteModal, setShowPasteModal] = useState(false);
   const [pastedText, setPastedText] = useState('');
+  const [isPushingOpname, setIsPushingOpname] = useState(false);
+  const [opnameSyncFeedback, setOpnameSyncFeedback] = useState<string | null>(null);
+
+  const completedOpnameSessions = opnameSessions.filter((s) => s.status === 'completed');
 
   const pendingCount = config.queue.filter((q) => q.status === 'pending').length;
   const syncedCount = config.queue.filter((q) => q.status === 'synced').length;
@@ -300,15 +314,17 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
     const pendingItems = config.queue.filter((q) => q.status === 'pending');
 
     if (webhookUrl && webhookUrl.startsWith('http') && pendingItems.length > 0) {
-      try {
-        await fetch(webhookUrl, {
-          method: 'POST',
-          mode: 'no-cors',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(pendingItems),
-        });
-      } catch (e) {
-        console.warn('Webhook POST error (proceeding with local queue update):', e);
+      const payloads = expandPendingQueueForWebhook(pendingItems, opnameSessions);
+      if (payloads.length > 0) {
+        await pushPayloadsToWebhook(webhookUrl, payloads);
+      } else {
+        // Fallback just in case no ALL_BATCH expansion applied
+        const nonBatch = pendingItems
+          .filter((q) => String(q.sku || '').toUpperCase() !== 'ALL_BATCH')
+          .map((q) => enrichQueueItemForWebhook(q));
+        if (nonBatch.length > 0) {
+          await pushPayloadsToWebhook(webhookUrl, nonBatch);
+        }
       }
     }
 
@@ -316,7 +332,7 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
       onPushQueueToSheet();
       setIsPushing(false);
       soundService.playSuccessChime();
-    }, 1000);
+    }, 600);
   };
 
   const handleCopyCode = () => {
@@ -336,7 +352,7 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
 
   const handleDownloadExcel = () => {
     soundService.playSuccessChime();
-    downloadDatabaseWorkbook(inventory, scanLogs, stockCards);
+    downloadDatabaseWorkbook(inventory, scanLogs, stockCards, opnameSessions);
   };
 
   const handleDownloadCsv = (sheetName: string) => {
@@ -1151,6 +1167,45 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
               <span className="text-[10px] text-zinc-500 block">Tercatat di Sheet</span>
             </div>
           </div>
+
+          {onPushOpnameSessionsToSheet && completedOpnameSessions.length > 0 && (
+            <div className="p-3 rounded-xl bg-purple-950/35 border border-purple-500/40 space-y-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="text-[11px] text-purple-200">
+                  <strong className="block text-white">
+                    Kirim Hasil Opname Rekonsel ke Sheet <span className="font-mono text-purple-300">Opname_Rekonsel</span>
+                  </strong>
+                  <span className="text-[10px] text-purple-300/90">
+                    Tersedia {completedOpnameSessions.length} sesi rekonsel selesai untuk dikirim/ulang ke Google Sheets.
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={isPushingOpname}
+                  onClick={async () => {
+                    setIsPushingOpname(true);
+                    setOpnameSyncFeedback(null);
+                    try {
+                      const res = await onPushOpnameSessionsToSheet(completedOpnameSessions);
+                      soundService.playSuccessChime();
+                      setOpnameSyncFeedback(res.message);
+                    } finally {
+                      setIsPushingOpname(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-[11px] font-bold rounded-lg flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  <span>{isPushingOpname ? 'Mengirim Opname...' : 'Kirim Opname Rekonsel'}</span>
+                </button>
+              </div>
+              {opnameSyncFeedback && (
+                <div className="text-[10px] text-emerald-300 bg-black/40 border border-emerald-500/30 rounded-lg px-2.5 py-1.5">
+                  {opnameSyncFeedback}
+                </div>
+              )}
+            </div>
+          )}
 
           {/* Antrean Data List */}
           <div className="space-y-2 max-h-80 overflow-y-auto pr-1 pt-1">

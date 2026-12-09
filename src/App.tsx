@@ -27,6 +27,10 @@ import {
   getAllowedWarehousesForUser,
 } from './types/warehouse';
 import { StorageService } from './utils/storage';
+import {
+  buildOpnameSyncPayloads,
+  pushPayloadsToWebhook,
+} from './utils/spreadsheetTemplate';
 import { soundService } from './utils/audio';
 import { auth } from './firebase';
 import { Loader2 } from 'lucide-react';
@@ -913,6 +917,11 @@ export default function App() {
       StorageService.saveStockCards(updatedCards);
     }
 
+    const hasWebhook = Boolean(
+      spreadsheetConfig.webhookUrl && spreadsheetConfig.webhookUrl.trim().startsWith('http')
+    );
+    const shouldAutoPush = spreadsheetConfig.autoSync && hasWebhook;
+
     // Queue for spreadsheet
     const queueItem: SyncQueueItem = {
       id: 'q-' + Date.now(),
@@ -927,19 +936,23 @@ export default function App() {
       operator: newLog.operatorName,
       timestamp: newLog.timestamp,
       notes: newLog.notes,
-      status: spreadsheetConfig.autoSync ? 'synced' : 'pending',
+      status: shouldAutoPush ? 'synced' : 'pending',
     };
 
     const updatedQueue = [queueItem, ...spreadsheetConfig.queue];
     const updatedConfig = {
       ...spreadsheetConfig,
       queue: updatedQueue,
-      lastSyncTime: spreadsheetConfig.autoSync
+      lastSyncTime: shouldAutoPush
         ? new Date().toISOString().replace('T', ' ').slice(0, 19)
         : spreadsheetConfig.lastSyncTime,
     };
     setSpreadsheetConfig(updatedConfig);
     StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    if (shouldAutoPush) {
+      pushPayloadsToWebhook(spreadsheetConfig.webhookUrl, [queueItem]);
+    }
 
     // Sync transaction to Firestore Cloud
     runCloudTask(async (uid) => {
@@ -1114,27 +1127,30 @@ export default function App() {
     setOpnameSessions(updatedSessions);
     StorageService.saveOpnameSessions(updatedSessions);
 
-    // 4. Queue spreadsheet sync
-    const queueItem: SyncQueueItem = {
-      id: 'q-opn-' + Date.now(),
-      type: 'OPNAME_RESULT',
-      referenceNo: session.code,
-      sku: 'ALL_BATCH',
-      name: session.title,
-      quantity: normalizedItems
-        .filter((it) => it.lastScannedAt)
-        .reduce((acc, it) => acc + Math.abs(it.difference), 0),
-      warehouse: session.warehouse,
-      operator: activeUser?.name || 'Supervisor',
-      timestamp: now,
-      status: spreadsheetConfig.autoSync ? 'synced' : 'pending',
-    };
-    const updatedConfig = {
+    // 4. Queue per-SKU Opname Rekonsel rows & push to Webhook if Auto-Sync is active
+    const hasWebhook = Boolean(
+      spreadsheetConfig.webhookUrl && spreadsheetConfig.webhookUrl.trim().startsWith('http')
+    );
+    const shouldAutoPush = spreadsheetConfig.autoSync && hasWebhook;
+    const { queueItems: opnameQueueItems, webhookPayloads } = buildOpnameSyncPayloads(
+      completedSession,
+      normalizedItems,
+      now,
+      activeUser?.name || completedSession.approvedBy || completedSession.operatorName || 'Supervisor',
+      shouldAutoPush
+    );
+
+    const updatedConfig: SpreadsheetSyncConfig = {
       ...spreadsheetConfig,
-      queue: [queueItem, ...spreadsheetConfig.queue],
+      queue: [...opnameQueueItems, ...spreadsheetConfig.queue],
+      lastSyncTime: shouldAutoPush ? now : spreadsheetConfig.lastSyncTime,
     };
     setSpreadsheetConfig(updatedConfig);
     StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    if (shouldAutoPush && webhookPayloads.length > 0) {
+      pushPayloadsToWebhook(spreadsheetConfig.webhookUrl, webhookPayloads);
+    }
 
     runCloudTask(async (uid) => {
       if (changedInventoryItems.length > 0) {
@@ -1145,14 +1161,103 @@ export default function App() {
       }
       const syncedCounts = normalizedItems.filter((it) => Boolean(it.lastScannedAt));
       await syncOpnameSessionToCloud(uid, completedSession, syncedCounts);
-      await syncQueueItemsToCloud(uid, [queueItem], false);
+      if (opnameQueueItems.length > 0) {
+        await syncQueueItemsToCloud(uid, opnameQueueItems, false);
+      }
     });
 
     confetti({ particleCount: 60, spread: 60, origin: { y: 0.7 } });
     setCloudSuccessMsg(
-      `Hasil opname ${session.code} berhasil diterapkan ke Saldo Stok dan Kartu Stok!`
+      shouldAutoPush
+        ? `Hasil opname ${session.code} diterapkan & dikirim ke sheet Opname_Rekonsel!`
+        : hasWebhook
+        ? `Hasil opname ${session.code} disimpan & masuk Antrean Spreadsheet (siap dikirim).`
+        : `Hasil opname ${session.code} diterapkan ke Saldo Stok dan Kartu Stok!`
     );
     setTimeout(() => setCloudSuccessMsg(null), 4000);
+  };
+
+  const handlePushOpnameSessionsToSheet = async (
+    sessionsToPush: OpnameSession[]
+  ): Promise<{ sent: boolean; rowCount: number; message: string }> => {
+    const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+    const webhookUrl = (spreadsheetConfig.webhookUrl || '').trim();
+    const hasWebhook = webhookUrl.startsWith('http');
+
+    const allQueueItems: SyncQueueItem[] = [];
+    const allPayloads: unknown[] = [];
+
+    for (const sess of sessionsToPush) {
+      const { queueItems, webhookPayloads } = buildOpnameSyncPayloads(
+        sess,
+        sess.items,
+        sess.completedAt || sess.createdAt || now,
+        sess.approvedBy || sess.operatorName || activeUser?.name || 'Supervisor',
+        hasWebhook
+      );
+      allQueueItems.push(...queueItems);
+      allPayloads.push(...webhookPayloads);
+    }
+
+    if (allPayloads.length === 0) {
+      return { sent: false, rowCount: 0, message: 'Tidak ada item opname untuk dikirim.' };
+    }
+
+    const pushed = hasWebhook ? await pushPayloadsToWebhook(webhookUrl, allPayloads) : false;
+
+    const finalQueueItems = allQueueItems.map((q) => ({
+      ...q,
+      status: pushed ? ('synced' as const) : ('pending' as const),
+    }));
+
+    const pushedSessionCodes = new Set(sessionsToPush.map((s) => s.code));
+    const legacyBatchToClose = spreadsheetConfig.queue
+      .filter(
+        (q) =>
+          String(q.sku || '').toUpperCase() === 'ALL_BATCH' &&
+          pushedSessionCodes.has(q.referenceNo)
+      )
+      .map((q) => ({ ...q, status: 'synced' as const }));
+
+    const remainingCleanQueue = spreadsheetConfig.queue.filter(
+      (q) =>
+        !(
+          String(q.sku || '').toUpperCase() === 'ALL_BATCH' &&
+          pushedSessionCodes.has(q.referenceNo)
+        )
+    );
+
+    const updatedConfig: SpreadsheetSyncConfig = {
+      ...spreadsheetConfig,
+      queue: [...finalQueueItems, ...remainingCleanQueue],
+      lastSyncTime: pushed ? now : spreadsheetConfig.lastSyncTime,
+      status: pushed ? 'connected' : spreadsheetConfig.status,
+    };
+    setSpreadsheetConfig(updatedConfig);
+    StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    runCloudTask(async (uid) => {
+      await syncSpreadsheetSettingsToCloud(uid, updatedConfig);
+      if (legacyBatchToClose.length > 0) {
+        await syncQueueItemsToCloud(uid, legacyBatchToClose, true);
+      }
+      await syncQueueItemsToCloud(uid, finalQueueItems, false);
+    });
+
+    if (pushed) {
+      confetti({ particleCount: 40, spread: 55, origin: { y: 0.6 } });
+      return {
+        sent: true,
+        rowCount: allPayloads.length,
+        message: `Berhasil mengirim ${allPayloads.length} item hasil Opname Rekonsel ke Google Spreadsheet!`,
+      };
+    }
+
+    return {
+      sent: false,
+      rowCount: finalQueueItems.length,
+      message: `${finalQueueItems.length} item Opname Rekonsel ditambahkan ke Antrean. Isi URL Webhook Apps Script di tab Spreadsheet > Koneksi & Webhook lalu kirim.`,
+    };
   };
 
   // Inbound Handlers (Fase 2)
@@ -1314,8 +1419,12 @@ export default function App() {
     StorageService.saveInboundOrders(updatedOrders);
 
     // 4. Add to sync queue
-    const queueItems: SyncQueueItem[] = order.items.map((it) => ({
-      id: 'q-in-' + Date.now() + '-' + it.sku,
+    const hasWebhook = Boolean(
+      spreadsheetConfig.webhookUrl && spreadsheetConfig.webhookUrl.trim().startsWith('http')
+    );
+    const shouldAutoPush = spreadsheetConfig.autoSync && hasWebhook;
+    const queueItems: SyncQueueItem[] = order.items.map((it, idx) => ({
+      id: `q-in-${Date.now()}-${idx}-${it.sku}`,
       type: 'BARANG_MASUK',
       referenceNo: order.poNumber,
       sku: it.sku,
@@ -1324,15 +1433,20 @@ export default function App() {
       warehouse: order.warehouse,
       operator: activeUser?.name || order.receiverOperator,
       timestamp: now,
-      status: spreadsheetConfig.autoSync ? 'synced' : 'pending',
+      status: shouldAutoPush ? 'synced' : 'pending',
     }));
 
     const updatedConfig = {
       ...spreadsheetConfig,
       queue: [...queueItems, ...spreadsheetConfig.queue],
+      lastSyncTime: shouldAutoPush ? now : spreadsheetConfig.lastSyncTime,
     };
     setSpreadsheetConfig(updatedConfig);
     StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    if (shouldAutoPush && queueItems.length > 0) {
+      pushPayloadsToWebhook(spreadsheetConfig.webhookUrl, queueItems);
+    }
 
     runCloudTask(async (uid) => {
       if (changedInventoryItems.length > 0) {
@@ -1516,8 +1630,12 @@ export default function App() {
     StorageService.saveOutboundOrders(updatedOrders);
 
     // 4. Add to sync queue
-    const queueItems: SyncQueueItem[] = order.items.map((it) => ({
-      id: 'q-out-' + Date.now() + '-' + it.sku,
+    const hasWebhook = Boolean(
+      spreadsheetConfig.webhookUrl && spreadsheetConfig.webhookUrl.trim().startsWith('http')
+    );
+    const shouldAutoPush = spreadsheetConfig.autoSync && hasWebhook;
+    const queueItems: SyncQueueItem[] = order.items.map((it, idx) => ({
+      id: `q-out-${Date.now()}-${idx}-${it.sku}`,
       type: 'BARANG_KELUAR',
       referenceNo: order.doNumber,
       sku: it.sku,
@@ -1526,15 +1644,20 @@ export default function App() {
       warehouse: order.warehouse,
       operator: activeUser?.name || order.pickerOperator,
       timestamp: now,
-      status: spreadsheetConfig.autoSync ? 'synced' : 'pending',
+      status: shouldAutoPush ? 'synced' : 'pending',
     }));
 
     const updatedConfig = {
       ...spreadsheetConfig,
       queue: [...queueItems, ...spreadsheetConfig.queue],
+      lastSyncTime: shouldAutoPush ? now : spreadsheetConfig.lastSyncTime,
     };
     setSpreadsheetConfig(updatedConfig);
     StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    if (shouldAutoPush && queueItems.length > 0) {
+      pushPayloadsToWebhook(spreadsheetConfig.webhookUrl, queueItems);
+    }
 
     runCloudTask(async (uid) => {
       if (changedInventoryItems.length > 0) {
@@ -1669,6 +1792,10 @@ export default function App() {
     StorageService.saveStockCards(updatedCards);
 
     // 3. Queue Spreadsheet Sync
+    const hasWebhook = Boolean(
+      spreadsheetConfig.webhookUrl && spreadsheetConfig.webhookUrl.trim().startsWith('http')
+    );
+    const shouldAutoPush = spreadsheetConfig.autoSync && hasWebhook;
     const queueItem: SyncQueueItem = {
       id: 'q-sc-' + Date.now(),
       type: mutation.qtyIn > 0 ? 'BARANG_MASUK' : 'BARANG_KELUAR',
@@ -1679,14 +1806,22 @@ export default function App() {
       warehouse: mutation.warehouse,
       operator: activeUser?.name || 'Operator Gudang',
       timestamp: mutation.date,
-      status: spreadsheetConfig.autoSync ? 'synced' : 'pending',
+      notes: mutation.notes,
+      status: shouldAutoPush ? 'synced' : 'pending',
     };
     const updatedConfig = {
       ...spreadsheetConfig,
       queue: [queueItem, ...spreadsheetConfig.queue],
+      lastSyncTime: shouldAutoPush
+        ? new Date().toISOString().replace('T', ' ').slice(0, 19)
+        : spreadsheetConfig.lastSyncTime,
     };
     setSpreadsheetConfig(updatedConfig);
     StorageService.saveSpreadsheetConfig(updatedConfig);
+
+    if (shouldAutoPush) {
+      pushPayloadsToWebhook(spreadsheetConfig.webhookUrl, [queueItem]);
+    }
 
     runCloudTask(async (uid) => {
       if (changedItem) {
@@ -1798,6 +1933,7 @@ export default function App() {
             onApplyOpnameAdjustment={handleApplyOpnameAdjustment}
             onDeleteOpnameSession={handleDeleteOpnameSession}
             onOpenStockCard={() => setActiveTab('stock_card')}
+            onPushOpnameToSheet={(sess) => handlePushOpnameSessionsToSheet([sess])}
             onLinkItemBarcode={(sku, barcode) => {
               const updated = inventory.map((item) =>
                 item.sku === sku ? { ...item, barcode } : item
@@ -1881,6 +2017,8 @@ export default function App() {
             inventory={inventory}
             scanLogs={scanLogs}
             stockCards={stockCards}
+            opnameSessions={opnameSessions}
+            onPushOpnameSessionsToSheet={handlePushOpnameSessionsToSheet}
             cloudUserEmail={cloudUser?.email || null}
             onOpenCloudLogin={() => setIsAuthModalOpen(true)}
           />
