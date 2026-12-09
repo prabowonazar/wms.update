@@ -122,6 +122,19 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
         if (onUpdateInventory) {
           onUpdateInventory(res.items);
         }
+        if (
+          spreadsheetUrl !== config.spreadsheetUrl ||
+          webhookUrl !== config.webhookUrl
+        ) {
+          onUpdateConfig({
+            ...config,
+            spreadsheetUrl,
+            webhookUrl,
+            activeSheetName,
+            autoSync,
+            status: 'connected',
+          });
+        }
         soundService.playSuccessChime();
         setPullResult({
           type: 'success',
@@ -472,6 +485,65 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
           />
         </div>
 
+        {/* Direct Google Spreadsheet URL Bar */}
+        <div className="bg-zinc-950/90 border border-zinc-800 rounded-xl p-2.5 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <label className="text-[11px] font-bold text-zinc-300 flex items-center gap-1.5">
+              <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              <span>Link Google Spreadsheet (Public / Viewer)</span>
+            </label>
+            <button
+              type="button"
+              onClick={() => setActiveSubTab('koneksi')}
+              className="text-[10px] font-bold text-amber-400 hover:text-amber-300 shrink-0 cursor-pointer underline underline-offset-2"
+            >
+              Pengaturan Lengkap
+            </button>
+          </div>
+          <div className="flex gap-1.5">
+            <input
+              type="text"
+              value={spreadsheetUrl}
+              onChange={(e) => setSpreadsheetUrl(e.target.value)}
+              onBlur={() => {
+                if (spreadsheetUrl !== config.spreadsheetUrl) {
+                  onUpdateConfig({
+                    ...config,
+                    spreadsheetUrl,
+                    webhookUrl,
+                    activeSheetName,
+                    autoSync,
+                    status: spreadsheetUrl ? 'connected' : config.status,
+                  });
+                }
+              }}
+              placeholder="Tempel link https://docs.google.com/spreadsheets/d/... di sini"
+              className="flex-1 min-w-0 bg-zinc-900 border border-zinc-700 rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 focus:outline-none focus:border-emerald-500 placeholder:text-zinc-600 select-text"
+            />
+            <button
+              type="button"
+              onClick={() =>
+                handlePasteFromClipboard((text) => {
+                  setSpreadsheetUrl(text);
+                  onUpdateConfig({
+                    ...config,
+                    spreadsheetUrl: text,
+                    webhookUrl,
+                    activeSheetName,
+                    autoSync,
+                    status: 'connected',
+                  });
+                })
+              }
+              className="px-2.5 py-1.5 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-bold rounded-lg border border-zinc-700 flex items-center gap-1 shrink-0 cursor-pointer"
+              title="Tempel link Google Spreadsheet"
+            >
+              <Clipboard className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Tempel</span>
+            </button>
+          </div>
+        </div>
+
         {/* Pull Result Alert Message */}
         {pullResult && (
           <div
@@ -490,18 +562,23 @@ export const SyncSpreadsheetTab: React.FC<SyncSpreadsheetTabProps> = ({
               <div className="font-bold">{pullResult.message}</div>
               {pullResult.type === 'error' && (
                 <div className="text-[11px] text-zinc-300 space-y-1.5 mt-1.5 bg-black/50 p-2.5 rounded-lg border border-red-500/20">
-                  <div className="font-semibold text-amber-300">💡 Kenapa belum otomatis ter-update?</div>
-                  <p className="text-[11px] text-zinc-300">
-                    Google Sheets tidak bisa mengirim data secara spontan ke browser HP tanpa izin akses terbuka atau penarikan (pull). Solusinya:
-                  </p>
+                  <div className="font-semibold text-amber-300">💡 Solusi Cepat:</div>
                   <ol className="list-decimal list-inside space-y-1 text-zinc-200">
                     <li>
-                      Pastikan Google Sheets diset ke:{' '}
-                      <strong className="text-white underline">"Siapa saja yang memiliki link dapat melihat" (Viewer)</strong> pada tombol Bagikan (Share) di Google Sheets Anda.
+                      Pastikan URL Google Sheets sudah diisi &amp; disimpan di tab{' '}
+                      <button
+                        type="button"
+                        onClick={() => setActiveSubTab('koneksi')}
+                        className="text-white underline font-semibold cursor-pointer"
+                      >
+                        Koneksi &amp; Webhook
+                      </button>
+                      , serta di-set ke <strong className="text-white">Anyone with the link (Viewer)</strong>.
                     </li>
                     <li>
                       <strong className="text-[#C6F232]">Cara Kilat 3 Detik:</strong> Klik tombol{' '}
-                      <strong className="text-white">"📋 Tempel Baris Spreadsheet (Copy-Paste)"</strong> di atas, cukup blok baris yang baru diedit di Google Sheets, tekan Ctrl+C, lalu Ctrl+V di sini!
+                      <strong className="text-white">"📋 Tempel Baris Spreadsheet (Copy-Paste)"</strong> atau{' '}
+                      <strong className="text-white">"📂 Unggah File Excel / CSV"</strong> di atas untuk impor instan!
                     </li>
                   </ol>
                 </div>

@@ -237,11 +237,11 @@ function doPost(e) {
 function doGet(e) {
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var shMaster = ss.getSheetByName('Master_Barang');
+    var shMaster = ss.getSheetByName('Master_Barang') || ss.getSheets()[0];
     if (!shMaster) {
       return ContentService.createTextOutput(JSON.stringify({
         status: 'error',
-        message: 'Sheet Master_Barang belum dibuat. Jalankan fungsi setupDatabase terlebih dahulu.'
+        message: 'Tidak ada tab sheet yang ditemukan di Google Spreadsheet.'
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -480,11 +480,34 @@ export function downloadSheetCSV(sheetName: string) {
 }
 
 /**
- * Extracts Google Sheet Document ID from full URL
+ * Extracts Google Sheet Document ID from full URL (excluding /d/e/ published URLs)
  */
 export function extractGoogleSheetId(url: string): string | null {
   if (!url) return null;
-  const match = url.match(/\/d\/([a-zA-Z0-9-_]+)/);
+  const trimmed = url.trim();
+  const pathMatch = trimmed.match(/\/d\/(?!e\/)([a-zA-Z0-9-_]{12,})/);
+  if (pathMatch) return pathMatch[1];
+  const queryMatch = trimmed.match(/[?&]id=([a-zA-Z0-9-_]{12,})/);
+  if (queryMatch) return queryMatch[1];
+  if (/^[a-zA-Z0-9-_]{25,}$/.test(trimmed)) return trimmed;
+  return null;
+}
+
+/**
+ * Extracts Google Sheet Publish-to-Web ID (/d/e/2PACX-...)
+ */
+export function extractGooglePublishedId(url: string): string | null {
+  if (!url) return null;
+  const match = url.match(/\/d\/e\/([a-zA-Z0-9-_]{12,})/);
+  return match ? match[1] : null;
+}
+
+/**
+ * Extracts Google Sheet tab gid from URL (?gid= or #gid=)
+ */
+export function extractGoogleSheetGid(url: string): string | null {
+  if (!url) return null;
+  const match = url.match(/[?#&]gid=(\d+)/);
   return match ? match[1] : null;
 }
 
@@ -554,49 +577,116 @@ function cleanNumericValue(val: any): number {
 export function convertRowsToInventoryItems(rows: string[][]): InventoryItem[] {
   if (rows.length < 2) return [];
 
-  const headerRow = rows[0].map((h) => String(h || '').toLowerCase().trim());
+  // Auto-detect header row within the first 10 rows (in case sheet has title/banner rows above header)
+  let headerRowIdx = 0;
+  const maxScan = Math.min(rows.length - 1, 10);
+  for (let r = 0; r < maxScan; r++) {
+    const candidate = rows[r].map((h) => String(h || '').toLowerCase().trim());
+    const score = candidate.filter(
+      (h) =>
+        h.includes('barcode') ||
+        h.includes('sku') ||
+        h.includes('kode') ||
+        h.includes('part') ||
+        h.includes('nama') ||
+        h.includes('barang') ||
+        h.includes('produk') ||
+        h.includes('item') ||
+        h.includes('deskripsi') ||
+        h.includes('stok') ||
+        h.includes('stock') ||
+        h.includes('qty') ||
+        h.includes('saldo') ||
+        h.includes('jumlah') ||
+        h.includes('satuan') ||
+        h.includes('unit') ||
+        h.includes('kategori') ||
+        h.includes('rak') ||
+        h.includes('bin') ||
+        h.includes('pusat') ||
+        h.includes('jakarta') ||
+        h.includes('meruya') ||
+        h.includes('surabaya') ||
+        h.includes('denpasar') ||
+        h.includes('bali')
+    ).length;
+    if (score >= 2) {
+      headerRowIdx = r;
+      break;
+    }
+  }
 
-  const idxBarcode = headerRow.findIndex((h) => h.includes('barcode') || h.includes('kode_barcode'));
+  const headerRow = rows[headerRowIdx].map((h) => String(h || '').toLowerCase().trim());
+
+  const idxBarcode = headerRow.findIndex((h) => h.includes('barcode') || h.includes('kode_barcode') || h === 'ean' || h === 'upc');
   const idxSku = headerRow.findIndex(
     (h) =>
       h.includes('sku') ||
       h.includes('kode_barang') ||
+      h.includes('kode barang') ||
+      h.includes('kode_item') ||
+      h.includes('part') ||
       (h.includes('kode') && !h.includes('barcode'))
   );
-  const idxName = headerRow.findIndex((h) => h.includes('nama') || h.includes('item') || h.includes('deskripsi'));
-  const idxCategory = headerRow.findIndex((h) => h.includes('kategori') || h.includes('category'));
-  const idxUnit = headerRow.findIndex((h) => h.includes('satuan') || h.includes('unit'));
+  const idxName = headerRow.findIndex(
+    (h) =>
+      h.includes('nama') ||
+      h.includes('produk') ||
+      (h.includes('barang') && !h.includes('kode') && !h.includes('id')) ||
+      h.includes('item') ||
+      h.includes('deskripsi') ||
+      h.includes('uraian')
+  );
+  const idxCategory = headerRow.findIndex((h) => h.includes('kategori') || h.includes('category') || h.includes('grup') || h.includes('group'));
+  const idxUnit = headerRow.findIndex((h) => h.includes('satuan') || h.includes('unit') || h.includes('uom'));
   const idxBin = headerRow.findIndex((h) => h.includes('rak') || h.includes('bin') || h.includes('lokasi'));
 
-  const idxStokPusat = headerRow.findIndex((h) => h.includes('stok') && (h.includes('pusat') || h.includes('pst')));
-  const idxStokMeruya = headerRow.findIndex((h) => h.includes('stok') && (h.includes('meruya') || h.includes('mry')));
-  const idxStokDenpasar = headerRow.findIndex((h) => h.includes('stok') && (h.includes('denpasar') || h.includes('dps') || h.includes('bali')));
-  const idxStokSurabaya = headerRow.findIndex((h) => h.includes('stok') && (h.includes('surabaya') || h.includes('sby')));
-  const idxStokGeneric = headerRow.findIndex((h) => (h === 'stok' || h === 'stock' || h.includes('stok_awal')) && !h.includes('min'));
+  const idxStokPusat = headerRow.findIndex(
+    (h) => !h.includes('min') && (h.includes('pusat') || h.includes('pst') || h.includes('jakarta') || h.includes('jkt'))
+  );
+  const idxStokMeruya = headerRow.findIndex((h) => !h.includes('min') && (h.includes('meruya') || h.includes('mry')));
+  const idxStokDenpasar = headerRow.findIndex(
+    (h) => !h.includes('min') && (h.includes('denpasar') || h.includes('dps') || h.includes('bali'))
+  );
+  const idxStokSurabaya = headerRow.findIndex((h) => !h.includes('min') && (h.includes('surabaya') || h.includes('sby')));
+  const idxStokGeneric = headerRow.findIndex(
+    (h) =>
+      (h === 'stok' || h === 'stock' || h === 'qty' || h === 'saldo' || h.includes('stok_awal') || h.includes('jumlah')) &&
+      !h.includes('min')
+  );
 
-  const idxMinPusat = headerRow.findIndex((h) => h.includes('min') && (h.includes('pusat') || h.includes('pst')));
+  const idxMinPusat = headerRow.findIndex((h) => h.includes('min') && (h.includes('pusat') || h.includes('pst') || h.includes('jakarta')));
   const idxMinMeruya = headerRow.findIndex((h) => h.includes('min') && (h.includes('meruya') || h.includes('mry')));
   const idxMinDenpasar = headerRow.findIndex((h) => h.includes('min') && (h.includes('denpasar') || h.includes('dps') || h.includes('bali')));
   const idxMinSurabaya = headerRow.findIndex((h) => h.includes('min') && (h.includes('surabaya') || h.includes('sby')));
-  const idxMinGeneric = headerRow.findIndex((h) => (h.includes('min') || h.includes('minimum')) && !h.includes('pusat') && !h.includes('meruya') && !h.includes('denpasar') && !h.includes('surabaya'));
+  const idxMinGeneric = headerRow.findIndex(
+    (h) =>
+      (h.includes('min') || h.includes('minimum')) &&
+      !h.includes('pusat') &&
+      !h.includes('meruya') &&
+      !h.includes('denpasar') &&
+      !h.includes('surabaya')
+  );
 
   const items: InventoryItem[] = [];
 
-  for (let i = 1; i < rows.length; i++) {
+  for (let i = headerRowIdx + 1; i < rows.length; i++) {
     const row = rows[i];
     if (!row || row.length === 0) continue;
 
-    const barcode = String(row[idxBarcode !== -1 ? idxBarcode : 0] || '').trim();
-    const sku = String(row[idxSku !== -1 ? idxSku : 1] || '').trim().toUpperCase();
-    const name = String(row[idxName !== -1 ? idxName : 2] || '').trim();
+    const barcode = String(idxBarcode !== -1 ? row[idxBarcode] : (idxSku === -1 ? row[0] : '') || '').trim();
+    const sku = String(idxSku !== -1 ? row[idxSku] : row[1] || '').trim().toUpperCase();
+    const name = String(idxName !== -1 ? row[idxName] : row[2] || '').trim();
 
     if (!name && !sku) continue;
+    // Skip example/placeholder header repeats
+    if (sku === 'SKU' || name.toLowerCase() === 'nama_barang') continue;
 
     const defaultMin = idxMinGeneric !== -1 ? cleanNumericValue(row[idxMinGeneric]) || 5 : 5;
-    const minP = idxMinPusat !== -1 ? (cleanNumericValue(row[idxMinPusat]) || defaultMin) : defaultMin;
-    const minM = idxMinMeruya !== -1 ? (cleanNumericValue(row[idxMinMeruya]) || defaultMin) : defaultMin;
-    const minD = idxMinDenpasar !== -1 ? (cleanNumericValue(row[idxMinDenpasar]) || defaultMin) : defaultMin;
-    const minS = idxMinSurabaya !== -1 ? (cleanNumericValue(row[idxMinSurabaya]) || defaultMin) : defaultMin;
+    const minP = idxMinPusat !== -1 ? cleanNumericValue(row[idxMinPusat]) || defaultMin : defaultMin;
+    const minM = idxMinMeruya !== -1 ? cleanNumericValue(row[idxMinMeruya]) || defaultMin : defaultMin;
+    const minD = idxMinDenpasar !== -1 ? cleanNumericValue(row[idxMinDenpasar]) || defaultMin : defaultMin;
+    const minS = idxMinSurabaya !== -1 ? cleanNumericValue(row[idxMinSurabaya]) || defaultMin : defaultMin;
 
     items.push({
       barcode: barcode || (sku ? sku : 'BC-' + Date.now().toString().slice(-6)),
@@ -606,7 +696,7 @@ export function convertRowsToInventoryItems(rows: string[][]): InventoryItem[] {
       unit: idxUnit !== -1 && row[idxUnit] ? String(row[idxUnit]).trim() : 'PCS',
       defaultBin: idxBin !== -1 && row[idxBin] ? String(row[idxBin]).trim().toUpperCase() : 'A-01',
       stock: {
-        'Gudang Pusat': cleanNumericValue(idxStokPusat !== -1 ? row[idxStokPusat] : (idxStokGeneric !== -1 ? row[idxStokGeneric] : 0)),
+        'Gudang Pusat': cleanNumericValue(idxStokPusat !== -1 ? row[idxStokPusat] : idxStokGeneric !== -1 ? row[idxStokGeneric] : 0),
         'Gudang Meruya': cleanNumericValue(idxStokMeruya !== -1 ? row[idxStokMeruya] : 0),
         'Gudang Denpasar': cleanNumericValue(idxStokDenpasar !== -1 ? row[idxStokDenpasar] : 0),
         'Gudang Surabaya': cleanNumericValue(idxStokSurabaya !== -1 ? row[idxStokSurabaya] : 0),
@@ -657,23 +747,42 @@ export function parseSpreadsheetFileToInventoryItems(
   const workbook = XLSX.read(data, { type: 'array' });
   if (!workbook.SheetNames || workbook.SheetNames.length === 0) return [];
 
-  const preferredSheet =
-    workbook.SheetNames.find((name) => name.trim().toLowerCase() === 'master_barang') ||
-    workbook.SheetNames.find((name) => {
+  const toNonEmptyRows = (sheetName: string): string[][] => {
+    const ws = workbook.Sheets[sheetName];
+    if (!ws) return [];
+    const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+    return rawRows
+      .map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []))
+      .filter((row) => row.some((cell) => cell.trim() !== ''));
+  };
+
+  // Prioritize Master_Barang, then any tab whose first 10 rows contain inventory headers, then try all tabs
+  const orderedSheets = [
+    ...workbook.SheetNames.filter((name) => name.trim().toLowerCase() === 'master_barang'),
+    ...workbook.SheetNames.filter((name) => {
+      if (name.trim().toLowerCase() === 'master_barang') return false;
       const ws = workbook.Sheets[name];
-      const preview = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
-      const firstRow = (preview[0] || []).map((c) => String(c || '').toLowerCase());
-      return firstRow.some((h) => h.includes('sku') || h.includes('nama') || h.includes('barcode'));
-    }) ||
-    workbook.SheetNames[0];
+      const preview = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' }).slice(0, 10);
+      return preview.some((row) =>
+        (Array.isArray(row) ? row : []).some((c) => {
+          const h = String(c || '').toLowerCase();
+          return h.includes('sku') || h.includes('nama') || h.includes('barcode') || h.includes('kode');
+        })
+      );
+    }),
+    ...workbook.SheetNames,
+  ];
 
-  const worksheet = workbook.Sheets[preferredSheet];
-  const rawRows = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, defval: '' });
-  const nonEmptyRows = rawRows
-    .map((row) => (Array.isArray(row) ? row.map((cell) => String(cell ?? '')) : []))
-    .filter((row) => row.some((cell) => cell.trim() !== ''));
+  const tried = new Set<string>();
+  for (const sheetName of orderedSheets) {
+    if (tried.has(sheetName)) continue;
+    tried.add(sheetName);
+    const rows = toNonEmptyRows(sheetName);
+    const items = convertRowsToInventoryItems(rows);
+    if (items.length > 0) return items;
+  }
 
-  return convertRowsToInventoryItems(nonEmptyRows);
+  return [];
 }
 
 /**
@@ -682,111 +791,353 @@ export function parseSpreadsheetFileToInventoryItems(
 export async function pullInventoryFromGoogleSpreadsheet(
   config: SpreadsheetSyncConfig
 ): Promise<{ success: boolean; items?: InventoryItem[]; message: string; method?: string }> {
-  const sheetId = extractGoogleSheetId(config.spreadsheetUrl);
+  const sheetUrl = (config.spreadsheetUrl || '').trim();
+  const webhookUrl = (config.webhookUrl || '').trim();
+  const sheetId = extractGoogleSheetId(sheetUrl);
+  const pubId = extractGooglePublishedId(sheetUrl);
+  const gid = extractGoogleSheetGid(sheetUrl);
 
-  // 1. Try Google Sheets Public CSV Export Endpoint
-  if (sheetId) {
+  if (!sheetUrl && !webhookUrl) {
+    return {
+      success: false,
+      message:
+        'URL Google Spreadsheet belum diisi. Masukkan link Google Sheets di tab "Koneksi & Webhook" lalu klik Simpan Pengaturan.',
+    };
+  }
+
+  let sawPrivateResponse = false;
+  let sawReadableEmptySheet = false;
+  let sawNetworkError = false;
+  let sawWebhookEmpty = false;
+  let webhookErrorMsg = '';
+  const attempts: string[] = [];
+
+  const isHtmlLoginResponse = (text: string): boolean => {
+    const sample = text.slice(0, 600).toLowerCase();
+    return (
+      sample.includes('<!doctype html') ||
+      sample.includes('<html') ||
+      sample.includes('accounts.google.com') ||
+      sample.includes('servicelogin')
+    );
+  };
+
+  const tryFetchCsv = async (url: string, methodLabel: string) => {
     try {
-      const gvizUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=Master_Barang`;
-      const res = await fetch(gvizUrl, { method: 'GET', headers: { Accept: 'text/csv' } });
-      if (res.ok) {
-        const csvText = await res.text();
-        // Check if response is not an HTML login page
-        if (!csvText.includes('<!DOCTYPE html>') && !csvText.includes('<html')) {
-          const rows = parseCSVToRows(csvText);
-          const items = convertRowsToInventoryItems(rows);
+      const res = await fetch(url, { method: 'GET' });
+      if (res.status === 401 || res.status === 403) {
+        sawPrivateResponse = true;
+        attempts.push(`${methodLabel}:HTTP_${res.status}`);
+        return null;
+      }
+      if (!res.ok) {
+        attempts.push(`${methodLabel}:HTTP_${res.status}`);
+        return null;
+      }
+      const csvText = await res.text();
+      if (isHtmlLoginResponse(csvText)) {
+        sawPrivateResponse = true;
+        attempts.push(`${methodLabel}:HTML_LOGIN`);
+        return null;
+      }
+      if (csvText.trim().startsWith('/*O_o*/')) {
+        attempts.push(`${methodLabel}:GVIZ_ERR`);
+        return null;
+      }
+      sawReadableEmptySheet = true;
+      const firstLine = csvText.split(/\r?\n/)[0] || '';
+      const normalizedCsv =
+        firstLine.includes(';') && !firstLine.includes(',') && !firstLine.includes('\t')
+          ? csvText.replace(/;/g, ',')
+          : csvText;
+      const rows = parseCSVToRows(normalizedCsv);
+      const items = convertRowsToInventoryItems(rows);
+      if (items.length > 0) {
+        return {
+          success: true,
+          items,
+          method: methodLabel,
+          message: `Berhasil menarik ${items.length} data barang langsung dari Google Spreadsheet!`,
+        };
+      }
+      attempts.push(`${methodLabel}:0_ITEMS(rows=${rows.length})`);
+      return null;
+    } catch {
+      sawNetworkError = true;
+      attempts.push(`${methodLabel}:CORS/NET_ERR`);
+      return null;
+    }
+  };
+
+  // JSONP loader for gviz/tq: works across origins even if fetch() CORS is blocked
+  const tryFetchGvizJsonp = (baseUrl: string, methodLabel: string): Promise<{
+    success: boolean;
+    items?: InventoryItem[];
+    message: string;
+    method?: string;
+  } | null> => {
+    if (typeof document === 'undefined') return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const cbName = `__sgGvizCb_${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+      const script = document.createElement('script');
+      let settled = false;
+
+      const cleanup = () => {
+        try {
+          delete (window as unknown as Record<string, unknown>)[cbName];
+        } catch {
+          (window as unknown as Record<string, unknown>)[cbName] = undefined;
+        }
+        if (script.parentNode) script.parentNode.removeChild(script);
+      };
+
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        attempts.push(`${methodLabel}:TIMEOUT`);
+        resolve(null);
+      }, 9000);
+
+      (window as unknown as Record<string, unknown>)[cbName] = (payload: any) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
+        try {
+          if (!payload || payload.status === 'error' || !payload.table) {
+            attempts.push(`${methodLabel}:GVIZ_ERR`);
+            resolve(null);
+            return;
+          }
+          sawReadableEmptySheet = true;
+          const cols: Array<{ label?: string }> = Array.isArray(payload.table.cols) ? payload.table.cols : [];
+          const rawRows: Array<{ c?: Array<{ v?: unknown; f?: string } | null> }> = Array.isArray(payload.table.rows)
+            ? payload.table.rows
+            : [];
+
+          const parsedRows: string[][] = [];
+          if (cols.some((c) => String(c?.label || '').trim() !== '')) {
+            parsedRows.push(cols.map((c) => String(c?.label || '').trim()));
+          }
+          for (const r of rawRows) {
+            const cells = Array.isArray(r?.c) ? r.c : [];
+            parsedRows.push(
+              cells.map((cell) => {
+                if (!cell) return '';
+                if (cell.v !== undefined && cell.v !== null) return String(cell.v);
+                if (cell.f !== undefined && cell.f !== null) return String(cell.f);
+                return '';
+              })
+            );
+          }
+
+          const items = convertRowsToInventoryItems(parsedRows);
           if (items.length > 0) {
-            return {
+            resolve({
               success: true,
               items,
-              method: 'google_sheets_gviz',
+              method: methodLabel,
               message: `Berhasil menarik ${items.length} data barang langsung dari Google Spreadsheet!`,
-            };
+            });
+          } else {
+            attempts.push(`${methodLabel}:0_ITEMS(rows=${parsedRows.length})`);
+            resolve(null);
           }
+        } catch {
+          attempts.push(`${methodLabel}:PARSE_ERR`);
+          resolve(null);
         }
-      }
-    } catch {
-      // Proceed to webhook fallback
+      };
+
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        cleanup();
+        sawNetworkError = true;
+        attempts.push(`${methodLabel}:SCRIPT_ERR`);
+        resolve(null);
+      };
+
+      const sep = baseUrl.includes('?') ? '&' : '?';
+      script.src = `${baseUrl}${sep}tqx=${encodeURIComponent(`responseHandler:${cbName}`)}`;
+      document.head.appendChild(script);
+    });
+  };
+
+  // 1. Try Google Sheets Published-to-Web URL (/d/e/2PACX-.../pub?output=csv)
+  if (pubId) {
+    const pubCsvUrl = `https://docs.google.com/spreadsheets/d/e/${pubId}/pub?output=csv${gid ? `&gid=${gid}` : ''}`;
+    const pubRes = await tryFetchCsv(pubCsvUrl, 'pub_csv');
+    if (pubRes) return pubRes;
+  }
+
+  // 2. Try Standard Google Sheets Public Endpoints (simple CORS GET + JSONP + XLSX multi-tab)
+  if (sheetId) {
+    const csvCandidates: Array<{ url: string; label: string }> = [
+      {
+        url: `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv&sheet=Master_Barang`,
+        label: 'gviz_master',
+      },
+      {
+        url: `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?tqx=out:csv${gid ? `&gid=${gid}` : ''}`,
+        label: 'gviz_gid',
+      },
+      {
+        url: `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv${gid ? `&gid=${gid}` : ''}`,
+        label: 'export_csv',
+      },
+    ];
+
+    for (const candidate of csvCandidates) {
+      const result = await tryFetchCsv(candidate.url, candidate.label);
+      if (result) return result;
     }
 
-    // Try alternate standard CSV export URL
-    try {
-      const exportUrl = `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=csv&sheet=Master_Barang`;
-      const res = await fetch(exportUrl, { method: 'GET' });
-      if (res.ok) {
-        const csvText = await res.text();
-        if (!csvText.includes('<!DOCTYPE html>') && !csvText.includes('<html')) {
-          const rows = parseCSVToRows(csvText);
-          const items = convertRowsToInventoryItems(rows);
-          if (items.length > 0) {
-            return {
-              success: true,
-              items,
-              method: 'google_sheets_export',
-              message: `Berhasil menarik ${items.length} data barang dari Google Spreadsheet!`,
-            };
+    // Try JSONP fallback (bypasses browser/WebView CORS restrictions)
+    const jsonpCandidates: Array<{ url: string; label: string }> = [
+      {
+        url: `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq?sheet=Master_Barang`,
+        label: 'jsonp_master',
+      },
+      {
+        url: `https://docs.google.com/spreadsheets/d/${sheetId}/gviz/tq${gid ? `?gid=${gid}` : ''}`,
+        label: 'jsonp_gid',
+      },
+    ];
+
+    for (const candidate of jsonpCandidates) {
+      const result = await tryFetchGvizJsonp(candidate.url, candidate.label);
+      if (result) return result;
+    }
+
+    // Try XLSX export & unconverted Drive XLSX download (scans ALL tabs in workbook)
+    const xlsxCandidates: Array<{ url: string; label: string }> = [
+      { url: `https://docs.google.com/spreadsheets/d/${sheetId}/export?format=xlsx`, label: 'export_xlsx' },
+      { url: `https://drive.google.com/uc?export=download&id=${sheetId}`, label: 'drive_xlsx' },
+    ];
+
+    for (const candidate of xlsxCandidates) {
+      try {
+        const res = await fetch(candidate.url, { method: 'GET' });
+        if (res.status === 401 || res.status === 403) {
+          sawPrivateResponse = true;
+          attempts.push(`${candidate.label}:HTTP_${res.status}`);
+        } else if (!res.ok) {
+          attempts.push(`${candidate.label}:HTTP_${res.status}`);
+        } else {
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          const buffer = await res.arrayBuffer();
+          if (contentType.includes('text/html')) {
+            sawPrivateResponse = true;
+            attempts.push(`${candidate.label}:HTML_LOGIN`);
+          } else {
+            const items = parseSpreadsheetFileToInventoryItems('google_sheet.xlsx', buffer);
+            sawReadableEmptySheet = true;
+            if (items.length > 0) {
+              return {
+                success: true,
+                items,
+                method: candidate.label,
+                message: `Berhasil menarik ${items.length} data barang langsung dari Google Spreadsheet!`,
+              };
+            }
+            attempts.push(`${candidate.label}:0_ITEMS`);
           }
         }
+      } catch {
+        sawNetworkError = true;
+        attempts.push(`${candidate.label}:CORS/NET_ERR`);
       }
-    } catch {
-      // Proceed to webhook fallback
     }
   }
 
-  // 2. Try Apps Script Webhook GET
-  if (config.webhookUrl && config.webhookUrl.startsWith('http')) {
+  // 3. Try Apps Script Webhook GET
+  if (webhookUrl && webhookUrl.startsWith('http')) {
     try {
-      const res = await fetch(config.webhookUrl, { method: 'GET' });
+      const res = await fetch(webhookUrl, { method: 'GET' });
       if (res.ok) {
         const json = await res.json();
         if (json.status === 'success' && Array.isArray(json.data) && json.data.length > 0) {
-          const items: InventoryItem[] = json.data.map((row: any, idx: number) => {
-            const sku = String(row.SKU || row.sku || `SKU-${idx + 100}`).trim().toUpperCase();
-            const barcode = String(row.Barcode || row.barcode || sku).trim();
-            const minP = cleanNumericValue(row.Min_Stok_Pusat || row.Min_Stok || 10);
-            const minM = cleanNumericValue(row.Min_Stok_Meruya || row.Min_Stok || 5);
-            const minD = cleanNumericValue(row.Min_Stok_Denpasar || row.Min_Stok || 5);
-            const minS = cleanNumericValue(row.Min_Stok_Surabaya || row.Min_Stok || 5);
-
+          // Convert array of objects into 2D table and reuse flexible column matcher
+          const headers = Object.keys(json.data[0] || {});
+          const tableRows: string[][] = [
+            headers,
+            ...json.data.map((row: Record<string, unknown>) =>
+              headers.map((h) => String(row?.[h] ?? ''))
+            ),
+          ];
+          const flexibleItems = convertRowsToInventoryItems(tableRows);
+          if (flexibleItems.length > 0) {
             return {
-              sku,
-              barcode,
-              name: String(row.Nama_Barang || row.name || sku).trim(),
-              category: String(row.Kategori || row.category || 'Umum').trim(),
-              unit: String(row.Satuan || row.unit || 'PCS').trim(),
-              defaultBin: String(row.Lokasi_Rak || row.binLocation || 'A-01').trim(),
-              stock: {
-                'Gudang Pusat': cleanNumericValue(row.Stok_Gudang_Pusat),
-                'Gudang Meruya': cleanNumericValue(row.Stok_Gudang_Meruya),
-                'Gudang Denpasar': cleanNumericValue(row.Stok_Gudang_Denpasar),
-                'Gudang Surabaya': cleanNumericValue(row.Stok_Gudang_Surabaya),
-              },
-              minStock: minP,
-              minStockPerWarehouse: {
-                'Gudang Pusat': minP,
-                'Gudang Meruya': minM,
-                'Gudang Denpasar': minD,
-                'Gudang Surabaya': minS,
-              },
+              success: true,
+              items: flexibleItems,
+              method: 'apps_script_get',
+              message: `Berhasil menarik ${flexibleItems.length} barang via Google Apps Script!`,
             };
-          });
-
-          return {
-            success: true,
-            items,
-            method: 'apps_script_get',
-            message: `Berhasil menarik ${items.length} barang via Google Apps Script!`,
-          };
+          }
+          sawWebhookEmpty = true;
+          attempts.push('webhook:0_MATCHING_ITEMS');
+        } else if (json.status === 'error' && json.message) {
+          webhookErrorMsg = String(json.message);
+          attempts.push(`webhook:ERR(${webhookErrorMsg.slice(0, 60)})`);
+        } else {
+          sawWebhookEmpty = true;
+          attempts.push('webhook:EMPTY');
         }
+      } else {
+        attempts.push(`webhook:HTTP_${res.status}`);
       }
     } catch {
-      // Handled in return
+      sawNetworkError = true;
+      attempts.push('webhook:NET_ERR');
     }
+  }
+
+  const diag = attempts.length > 0 ? ` [${attempts.slice(0, 4).join(', ')}]` : '';
+
+  if (!sheetId && !pubId && !webhookUrl.startsWith('http')) {
+    return {
+      success: false,
+      message:
+        'Link Google Spreadsheet tidak valid. Pastikan Anda menyalin URL lengkap dari browser (https://docs.google.com/spreadsheets/d/...).',
+    };
+  }
+
+  // If user only filled Webhook URL (or spreadsheet URL is empty/invalid)
+  if (!sheetId && !pubId) {
+    if (webhookErrorMsg) {
+      return {
+        success: false,
+        message: `Apps Script merespons: "${webhookErrorMsg}". Tips: Tempel juga Link Google Spreadsheet (docs.google.com/spreadsheets/d/...) di kolom Link Spreadsheet di atas agar bisa ditarik langsung.`,
+      };
+    }
+    if (sawWebhookEmpty) {
+      return {
+        success: false,
+        message:
+          'Webhook Apps Script aktif, namun tab Master_Barang di spreadsheet masih kosong (0 baris barang) dan Link Google Spreadsheet belum diisi di atas. Tempel URL Google Spreadsheet (https://docs.google.com/spreadsheets/d/...) di atas atau isi data pada tab Master_Barang.',
+      };
+    }
+  }
+
+  if (sawReadableEmptySheet) {
+    return {
+      success: false,
+      message: `Spreadsheet sudah terbuka (Public), tetapi belum ditemukan baris barang yang cocok. Pastikan ada baris header (Barcode / SKU / Nama_Barang) di tab Master_Barang atau tab aktif.${diag}`,
+    };
+  }
+
+  if (sawNetworkError && !sawPrivateResponse) {
+    return {
+      success: false,
+      message: `Gagal terhubung ke server Google Sheets (koneksi terblokir/offline). Pastikan internet aktif, atau gunakan Google Apps Script Webhook / Unggah file Excel.${diag}`,
+    };
   }
 
   return {
     success: false,
-    message:
-      'Spreadsheet Anda saat ini masih Private (terkunci). Agar WMS bisa menarik data otomatis: Buka Google Sheet > Klik tombol "Bagikan" (Share) di pojok kanan atas > Ubah Akses Umum menjadi "Siapa saja yang memiliki link dapat melihat (Viewer)".',
+    message: `Google masih menolak akses atau file belum berformat Google Sheets (jika file masih .xlsx di Drive, klik File > Simpan sebagai Google Spreadsheet, atau pastikan akses Viewer terbuka).${diag}`,
   };
 }
